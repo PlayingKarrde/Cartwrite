@@ -11,7 +11,7 @@ it.
 
 ## Features
 
-- Reads NSP, NSZ, XCI and XCZ files, including XCIs that Cartwrite or NSC_Builder made earlier.
+- Reads NSP, NSZ, XCI, XCZ and NUP files, including XCIs that Cartwrite or NSC_Builder made earlier.
 - Groups everything by game automatically and keeps only the newest update and the newest
   version of each DLC. Older and duplicate copies are listed but left out.
 - Shows each game's name, icon, publisher and version before you build, so you can check what
@@ -21,8 +21,8 @@ it.
 - Can lower the required system version so the game doesn't ask for a system update it doesn't
   need (see [Options](#options)).
 - Can split output into 4 GB parts for FAT32 SD cards.
-- Can also pack a game, its update and its DLC into a NUP file for emulators (experimental, see
-  [Build a NUP](#build-a-nup)).
+- Can also pack a game, its update and its DLC into a NUP file for emulators, read NUPs back,
+  extract them and add DLC to them (experimental, see [Build a NUP](#build-a-nup)).
 - Can also extract a game to a folder with its update applied (exefs, romfs and control), and
   optionally each DLC's data to a folder next to it, for example to look inside a game you own
   or to mod it.
@@ -168,6 +168,29 @@ Notes:
 - The NUP has no tickets or signatures and is not for a real console.
 - Command line: `cartwrite-cli nup [-o DIR] [--no-compress] <files...>`.
 
+### Open a NUP
+
+NUP files can be added like any other file. Each one shows up as a game card with its base game,
+update and DLC, read from the NUP's own records. From there:
+
+- **Folder** extracts it, in the same layout as extracting an NSP or XCI. The update in a NUP
+  already holds the whole game, so that is what goes into the folder. The control data and icon
+  come from the NUP; the boot logo isn't in a NUP, so there is no `logo` folder. Every file is
+  checked against the checksum stored in the NUP as it is written.
+- **NUP** builds a new NUP. Drop the NUP together with a DLC's NSP or XCI to get a NUP with the
+  DLC added: the files already in the NUP are copied exactly as they are stored, and only the DLC
+  is packed. DLC in the NUP with the same ID as a newer one you add is replaced.
+- **XCI** and **Separate NSPs** aren't offered: a NUP holds the game's decrypted files, not the
+  NCAs those are made of.
+
+A few combinations can't work and are refused with a reason:
+
+- An update from an NSP or XCI can't be applied to a game in a NUP, because an update patches
+  the game's NCAs. Make the NUP from the game's NSP or XCI instead.
+- A game in a NUP can't be extracted together with DLC from NSPs. Build a NUP with both first,
+  then extract that.
+- If the same title is in both a NUP and an NSP or XCI, the NSP or XCI copy is used.
+
 ### Save as separate NSPs
 
 Choose **Separate NSPs** on a game card and click **Save…**, pick a folder and click **Save**. The base game, the update and
@@ -300,7 +323,8 @@ cartwrite-cli nup [-o DIR] [--no-compress] [--keys FILE] <files or folders...>
   earlier extraction.
 - `nsp` writes each title to an NSP of its own, in a folder per game inside `DIR`.
 - `nup` writes one NUP per game into `DIR` (default `output`). `--no-compress` stores every file
-  as it is.
+  as it is. NUP files can be inputs too, for example a NUP and a DLC's NSP to add the DLC.
+- `info` and `extract` also read NUP files.
 - `--keys` points at a specific `prod.keys`.
 
 The exit code is non-zero if any game failed.
@@ -342,7 +366,7 @@ cargo test --workspace
 - Content with a personalized (console-bound) ticket can't be converted.
 - Output is an XCI, a NUP, separate NSPs or an extracted folder. NSZ compression, trimming and
   verification from NSC_Builder aren't ported yet.
-- NUP files can't be read as input yet, so DLC can't be added to an existing NUP.
+- A NUP can't be turned back into an XCI or NSPs.
 - Sparse storage (used by a few titles whose base data ships in the update) can't be extracted
   yet.
 

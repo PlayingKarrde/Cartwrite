@@ -24,18 +24,20 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
 use crate::build::Progress;
-use crate::container::Entry;
+use crate::container::{ContainerKind, Entry};
 use crate::error::{fmt_err, Error, Result};
 use crate::extract::{
-    add_dlc_parts, check_cancel, check_dlc_updates, in_part, list, plan_parts, sibling_path, temp_path, with_part_data,
-    ExtractOptions, Listing, NczCache, Part,
+    add_dlc_parts, check_cancel, check_dlc_updates, dlc_path, finish_outputs, in_part, list, plan_parts,
+    prepare_outputs, sibling_path, temp_path, with_part_data, ExtractOptions, Listing, NczCache, Part,
 };
 use crate::keys::Keys;
-use crate::scan::{Title, TitleKind};
+use crate::nacp::Nacp;
+use crate::scan::{NcaRef, Title, TitleKind};
 use crate::storage::Storage;
 
 pub const MAGIC: &[u8; 4] = b"NUP\x01";
@@ -94,13 +96,29 @@ struct Package<'a> {
     /// The title the package's meta block describes.
     title: &'a Title,
     meta: Vec<u8>,
+    /// For a package copied from another NUP: that NUP (an index into the open NUPs) and its package there.
+    copy: Option<(usize, usize)>,
 }
 
 /// One file of the NUP, in write order.
 struct FileItem {
     package: usize,
     path: Vec<String>,
-    part: usize,
+    size: u64,
+    src: FileSrc,
+}
+
+#[derive(Clone, Copy)]
+enum FileSrc {
+    /// Read from a part's data at this offset.
+    Part { part: usize, offset: u64 },
+    /// Copied as it is stored in an open NUP: its index there, and the file's index in it.
+    Copy { nup: usize, file: usize },
+}
+
+/// Where a file's bytes are in a part's data.
+#[derive(Clone, Copy)]
+struct Span {
     offset: u64,
     size: u64,
 }
@@ -123,7 +141,20 @@ pub fn build_nup(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<PathBuf>> {
-    let (parts, mut packages) = plan(keys, titles)?;
+    // The NUPs that packages are copied from.
+    let mut nup_paths: Vec<PathBuf> = Vec::new();
+    for t in titles.iter().filter(|t| t.from_nup()) {
+        if !nup_paths.contains(&t.source) {
+            nup_paths.push(t.source.as_ref().clone());
+        }
+    }
+    let mut nups = nup_paths.iter().map(|p| Nup::open(p)).collect::<Result<Vec<_>>>()?;
+    let (parts, mut packages) = plan(keys, titles, &nup_paths)?;
+    for pkg in &mut packages {
+        if let Some((n, p)) = pkg.copy {
+            pkg.meta = nups[n].meta_bytes(p)?;
+        }
+    }
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(|e| Error::File { path: dir.to_path_buf(), source: e })?;
     }
@@ -143,9 +174,11 @@ pub fn build_nup(
         }
         let ctx = Ctx { keys, cache: &cache, parts: &parts, listings: &listings };
         for i in 0..packages.len() {
-            packages[i].meta = meta_block(&ctx, &packages, i)?;
+            if packages[i].copy.is_none() {
+                packages[i].meta = meta_block(&ctx, &packages, i)?;
+            }
         }
-        write_nup(&ctx, &packages, &partial, opts, cancel, progress)
+        write_nup(&ctx, &mut nups, &packages, &partial, opts, cancel, progress)
     })();
     let _ = fs::remove_dir_all(&temp);
     if let Err(e) = result {
@@ -156,8 +189,9 @@ pub fn build_nup(
     Ok(vec![out.to_path_buf()])
 }
 
-/// The packages of a NUP and the NCA sections they read.
-fn plan<'a>(keys: &Keys, titles: &[&'a Title]) -> Result<(Vec<Part<'a>>, Vec<Package<'a>>)> {
+/// The packages of a NUP and the NCA sections they read. A title read from a NUP (one of `nup_paths`) is copied
+/// from it as it is; the others are read from their NCAs.
+fn plan<'a>(keys: &Keys, titles: &[&'a Title], nup_paths: &[PathBuf]) -> Result<(Vec<Part<'a>>, Vec<Package<'a>>)> {
     let Some(base) = titles.iter().copied().find(|t| t.kind == TitleKind::Base) else {
         return Err(Error::Unsupported("a NUP needs the base game, and none is selected".into()));
     };
@@ -165,24 +199,55 @@ fn plan<'a>(keys: &Keys, titles: &[&'a Title]) -> Result<(Vec<Part<'a>>, Vec<Pac
     let opts = ExtractOptions::default();
     let mut parts = Vec::new();
     let mut packages = Vec::new();
+    let copy_of =
+        |t: &Title| t.nup_package.map(|p| (nup_paths.iter().position(|n| n == t.source.as_ref()).expect("opened"), p));
     let mut add = |parts: &mut Vec<Part<'a>>, new: Vec<Part<'a>>, title: &'a Title, kind: u8, version: u32| {
         let start = parts.len();
         parts.extend(new);
         let title_id = if kind == KIND_ADDON { title.title_id } else { title.application_id };
-        packages.push(Package { title_id, version, kind, parts: start..parts.len(), title, meta: Vec::new() });
+        let copy = copy_of(title);
+        packages.push(Package { title_id, version, kind, parts: start..parts.len(), title, meta: Vec::new(), copy });
     };
-    add(&mut parts, plan_parts(keys, &[base], &opts)?, base, KIND_BASE, base.version);
+    let new_parts =
+        |t: &[&'a Title]| if t.iter().any(|t| t.from_nup()) { Ok(Vec::new()) } else { plan_parts(keys, t, &opts) };
+    add(&mut parts, new_parts(&[base])?, base, KIND_BASE, base.version);
     if let Some(u) = update {
-        add(&mut parts, plan_parts(keys, &[base, u], &opts)?, u, KIND_UPDATE, u.version);
+        if base.from_nup() && !u.from_nup() {
+            return Err(Error::Unsupported(format!(
+                "the update in {} can't be applied to the game in {}: a NUP holds the game's files, not the NCAs an \
+                 update patches. Make the NUP from the game's NSP or XCI instead",
+                file_name(&u.source),
+                file_name(&base.source)
+            )));
+        }
+        let new = if u.from_nup() { Vec::new() } else { plan_parts(keys, &[base, u], &opts)? };
+        add(&mut parts, new, u, KIND_UPDATE, u.version);
     }
     check_dlc_updates(titles)?;
     for dlc in titles.iter().copied().filter(|t| t.kind == TitleKind::Dlc) {
+        if dlc.from_nup() {
+            if let Some(u) = titles.iter().find(|t| t.kind == TitleKind::DlcUpdate && t.data_id == Some(dlc.title_id)) {
+                return Err(Error::Unsupported(format!(
+                    "the DLC update in {} can't be applied to the DLC {:016X} in {}, which holds its files rather \
+                     than its NCAs",
+                    file_name(&u.source),
+                    dlc.title_id,
+                    file_name(&dlc.source)
+                )));
+            }
+            add(&mut parts, Vec::new(), dlc, KIND_ADDON, dlc.version);
+            continue;
+        }
         let mut new = Vec::new();
         let dlc_update = add_dlc_parts(keys, &mut new, titles, dlc, Path::new(""))?;
         let version = dlc_update.map_or(dlc.version, |u| u.version.max(dlc.version));
         add(&mut parts, new, dlc, KIND_ADDON, version);
     }
     Ok((parts, packages))
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// What the writer reads from.
@@ -468,6 +533,7 @@ impl Write for Out {
 
 fn write_nup(
     ctx: &Ctx,
+    nups: &mut [Nup],
     packages: &[Package],
     path: &Path,
     opts: &NupOptions,
@@ -478,12 +544,26 @@ fn write_nup(
     let mut files = Vec::new();
     let mut extra_dirs = BTreeSet::new();
     for (pi, pkg) in packages.iter().enumerate() {
+        if let Some((n, p)) = pkg.copy {
+            for (path, f) in nups[n].tree(p) {
+                match f {
+                    Some(file) => {
+                        let size = nups[n].files[file].size;
+                        files.push(FileItem { package: pi, path, size, src: FileSrc::Copy { nup: n, file } });
+                    }
+                    None => {
+                        extra_dirs.insert((pi, path));
+                    }
+                }
+            }
+            continue;
+        }
         for part in pkg.parts.clone().filter(|&i| ctx.in_tree(i)) {
             let dest = ctx.dest(part);
             extra_dirs.insert((pi, dest.clone()));
             let mut add = |rel: &[String], offset: u64, size: u64| {
                 let path = dest.iter().chain(rel).cloned().collect();
-                files.push(FileItem { package: pi, path, part, offset, size });
+                files.push(FileItem { package: pi, path, size, src: FileSrc::Part { part, offset } });
             };
             match &ctx.listings[part] {
                 Listing::Pfs0(entries) => {
@@ -530,11 +610,11 @@ fn write_nup(
     // Extents already written, by file size, so only files that could be equal to one are hashed first.
     let mut by_size: HashMap<u64, Vec<FileExtent>> = HashMap::new();
     let mut buf = vec![0u8; COPY_BUF];
+    // Extents copied from another NUP, so one that was shared there is shared here too.
+    let mut copied: HashMap<(usize, u64, u64), FileExtent> = HashMap::new();
     let mut i = 0;
     let mut last_package = usize::MAX;
     while i < files.len() {
-        let part = files[i].part;
-        let end = i + files[i..].iter().take_while(|f| f.part == part).count();
         let pkg = files[i].package;
         if pkg != last_package {
             last_package = pkg;
@@ -543,19 +623,53 @@ fn write_nup(
                 KIND_UPDATE => "update (applied to the game)".to_string(),
                 _ => format!("DLC {:016X}", packages[pkg].title_id),
             };
-            progress(Progress::Log(format!("Packing the {what}")));
+            let how = if packages[pkg].copy.is_some() { "Copying" } else { "Packing" };
+            progress(Progress::Log(format!("{how} the {what}")));
         }
+        let part = match files[i].src {
+            FileSrc::Copy { nup, file } => {
+                check_cancel(cancel)?;
+                let f = &files[i];
+                let rec = nups[nup].files[file].clone();
+                let e = if f.size == 0 {
+                    FileExtent { extent: Extent { offset: 0, size: 0, codec: CODEC_RAW }, sha256: rec.sha256 }
+                } else if let Some(e) = copied.get(&(nup, rec.extent_offset, rec.extent_size)) {
+                    *e
+                } else {
+                    let start = out.pos;
+                    nups[nup].copy_stored(file, &mut out, cancel)?;
+                    out.align16()?;
+                    let e = FileExtent {
+                        extent: Extent { offset: start, size: rec.extent_size, codec: rec.codec },
+                        sha256: rec.sha256,
+                    };
+                    copied.insert((nup, rec.extent_offset, rec.extent_size), e);
+                    by_size.entry(f.size).or_default().push(e);
+                    e
+                };
+                extents[i] = Some(e);
+                done += f.size;
+                progress(Progress::Bytes { done, total });
+                i += 1;
+                continue;
+            }
+            FileSrc::Part { part, .. } => part,
+        };
+        let end =
+            i + files[i..].iter().take_while(|f| matches!(f.src, FileSrc::Part { part: p, .. } if p == part)).count();
         let p = &ctx.parts[part];
         with_part_data(ctx.keys, ctx.cache, &p.source, |s| {
             for fi in i..end {
                 let f = &files[fi];
+                let FileSrc::Part { offset, .. } = f.src else { unreachable!() };
+                let span = Span { offset, size: f.size };
                 if f.size == 0 {
                     let sha256 = Sha256::digest([]).into();
                     extents[fi] = Some(FileExtent { extent: Extent { offset: 0, size: 0, codec: CODEC_RAW }, sha256 });
                     continue;
                 }
                 if let Some(same_size) = by_size.get(&f.size) {
-                    let sha256 = hash(s, f, &mut buf, cancel)?;
+                    let sha256 = hash(s, span, &mut buf, cancel)?;
                     if let Some(twin) = same_size.iter().find(|e| e.sha256 == sha256) {
                         extents[fi] = Some(*twin);
                         done += f.size;
@@ -563,7 +677,7 @@ fn write_nup(
                         continue;
                     }
                 }
-                let e = store(s, f, &mut out, opts, &mut buf, cancel, &mut |n| {
+                let e = store(s, span, &mut out, opts, &mut buf, cancel, &mut |n| {
                     done += n;
                     progress(Progress::Bytes { done, total });
                 })?;
@@ -627,7 +741,7 @@ fn uuid(packages: &[Package]) -> [u8; 16] {
 }
 
 /// Reads a file through to hash it.
-fn hash(s: &mut dyn Storage, f: &FileItem, buf: &mut [u8], cancel: &AtomicBool) -> Result<[u8; 32]> {
+fn hash(s: &mut dyn Storage, f: Span, buf: &mut [u8], cancel: &AtomicBool) -> Result<[u8; 32]> {
     let mut h = Sha256::new();
     each_chunk(s, f, buf, cancel, &mut |chunk| {
         h.update(chunk);
@@ -639,7 +753,7 @@ fn hash(s: &mut dyn Storage, f: &FileItem, buf: &mut [u8], cancel: &AtomicBool) 
 /// Calls `f` with the file's bytes, a buffer at a time.
 fn each_chunk(
     s: &mut dyn Storage,
-    f: &FileItem,
+    f: Span,
     buf: &mut [u8],
     cancel: &AtomicBool,
     each: &mut dyn FnMut(&[u8]) -> Result<()>,
@@ -659,7 +773,7 @@ fn each_chunk(
 /// 16-byte boundary. `advanced` is called with the bytes read the first time through.
 fn store(
     s: &mut dyn Storage,
-    f: &FileItem,
+    f: Span,
     out: &mut Out,
     opts: &NupOptions,
     buf: &mut [u8],
@@ -896,15 +1010,81 @@ impl Nup {
         Ok(data)
     }
 
-    /// The meta block records of package `p`: (type, payload).
-    pub fn meta(&mut self, p: usize) -> Result<Vec<(u16, Vec<u8>)>> {
+    /// The raw meta block of package `p` (empty when it has none).
+    pub fn meta_bytes(&mut self, p: usize) -> Result<Vec<u8>> {
         let pkg = &self.packages[p];
-        if pkg.meta_size == 0 {
+        if pkg.meta_size == 0 || pkg.meta_offset == 0 {
             return Ok(Vec::new());
         }
         self.file.seek(SeekFrom::Start(pkg.meta_offset))?;
         let mut block = vec![0u8; pkg.meta_size as usize];
         self.file.read_exact(&mut block)?;
+        Ok(block)
+    }
+
+    /// Writes file `i`'s extent to `out` exactly as it is stored (compressed or not).
+    fn copy_stored(&mut self, i: usize, out: &mut dyn Write, cancel: &AtomicBool) -> Result<()> {
+        let f = &self.files[i];
+        self.file.seek(SeekFrom::Start(f.extent_offset))?;
+        let mut left = f.extent_size;
+        let mut buf = vec![0u8; COPY_BUF.min(left as usize)];
+        while left > 0 {
+            check_cancel(cancel)?;
+            let n = (left as usize).min(buf.len());
+            self.file.read_exact(&mut buf[..n])?;
+            out.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        Ok(())
+    }
+
+    /// Writes file `i`'s content to `out` a piece at a time, checking it against its SHA-256 at the end.
+    /// `advanced` is called with each piece's length.
+    pub fn read_to(
+        &mut self,
+        i: usize,
+        out: &mut dyn Write,
+        cancel: &AtomicBool,
+        advanced: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let f = self.files[i].clone();
+        self.file.seek(SeekFrom::Start(f.extent_offset))?;
+        let stored = (&mut self.file).take(f.extent_size);
+        let mut reader: Box<dyn Read + '_> = match f.codec {
+            CODEC_RAW => Box::new(stored),
+            _ => Box::new(
+                zstd::stream::read::Decoder::new(stored)
+                    .map_err(|e| Error::Format(format!("{} can't be decompressed: {e}", f.name)))?,
+            ),
+        };
+        let mut h = Sha256::new();
+        let mut got = 0u64;
+        let mut buf = vec![0u8; COPY_BUF];
+        loop {
+            check_cancel(cancel)?;
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return fmt_err(format!("{} can't be read: {e}", f.name)),
+            };
+            got += n as u64;
+            if got > f.size {
+                break;
+            }
+            h.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            advanced(n as u64);
+        }
+        if got != f.size || h.finalize()[..] != f.sha256 {
+            return fmt_err(format!("{} in the NUP is damaged (its checksum doesn't match)", f.name));
+        }
+        Ok(())
+    }
+
+    /// The meta block records of package `p`: (type, payload).
+    pub fn meta(&mut self, p: usize) -> Result<Vec<(u16, Vec<u8>)>> {
+        let block = self.meta_bytes(p)?;
         let mut out = Vec::new();
         let mut o = 0;
         while o + 8 <= block.len() {
@@ -916,6 +1096,194 @@ impl Nup {
         }
         Ok(out)
     }
+}
+
+/// Reads a NUP as input: one title per package, so it groups with other files like an NSP would. The name, icon
+/// and versions come from the meta blocks; DLC belong to the NUP's game.
+pub fn scan_nup(path: &Path) -> Result<Vec<Title>> {
+    let mut nup = Nup::open(path)?;
+    let source = Arc::new(path.to_path_buf());
+    let game = nup.packages.iter().find(|p| p.kind == KIND_BASE || p.kind == KIND_UPDATE).map(|p| p.title_id & !0x800);
+    // The game's control data, name and icon are in the base package's meta block (or the first package's).
+    let (mut nacp, mut icon, mut name, mut publisher) = (None, None, None, None);
+    for i in 0..nup.packages.len() {
+        let meta = nup.meta(i)?;
+        let get = |t: u16| meta.iter().find(|r| r.0 == t).map(|r| r.1.clone());
+        let text = |t: u16| get(t).map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').to_string());
+        nacp = nacp.or_else(|| get(META_NACP).and_then(|n| Nacp::parse(&n)));
+        icon = icon.or_else(|| get(META_ICON));
+        name = name.or_else(|| text(META_TITLE_NAME));
+        publisher = publisher.or_else(|| text(META_PUBLISHER));
+    }
+    let icon = icon.map(Arc::new);
+    let sizes: Vec<u64> =
+        list_files(&nup).iter().map(|files| files.values().map(|&f| nup.files[f].size).sum()).collect();
+    let mut titles = Vec::new();
+    for (i, size) in sizes.into_iter().enumerate() {
+        let pkg = nup.packages[i].clone();
+        let (kind, title_id, application_id) = match (pkg.kind, game) {
+            (KIND_BASE, _) => (TitleKind::Base, pkg.title_id, pkg.title_id),
+            (KIND_UPDATE, _) => (TitleKind::Update, pkg.title_id | 0x800, pkg.title_id & !0x800),
+            (KIND_ADDON, Some(app)) => (TitleKind::Dlc, pkg.title_id, app),
+            // DLC on their own: the game's id, the way Switch DLC ids are made from it.
+            (KIND_ADDON, None) => (TitleKind::Dlc, pkg.title_id, pkg.title_id.wrapping_sub(0x1000) & !0xFFF),
+            (k, _) => return fmt_err(format!("package {i} has kind {k}, which isn't supported")),
+        };
+        let display = nup
+            .meta(i)?
+            .into_iter()
+            .find(|r| r.0 == META_DISPLAY_VERSION)
+            .map(|r| String::from_utf8_lossy(&r.1).trim_end_matches('\0').to_string());
+        let nacp = match kind {
+            TitleKind::Base | TitleKind::Update => {
+                let mut n = nacp.clone().unwrap_or_default();
+                if let Some(name) = &name {
+                    n.title = name.clone();
+                }
+                if let Some(p) = &publisher {
+                    n.publisher = p.clone();
+                }
+                if let Some(v) = display {
+                    n.display_version = v;
+                }
+                (!n.title.is_empty() || !n.display_version.is_empty()).then_some(n)
+            }
+            _ => None,
+        };
+        let meta = NcaRef {
+            source: source.clone(),
+            offset: 0,
+            stored_size: size,
+            nca_size: size,
+            is_ncz: false,
+            out_name: String::new(),
+            content_type: crate::cnmt::CT_META,
+            id_offset: 0,
+            key_generation: 0,
+            rights_id: None,
+        };
+        titles.push(Title {
+            title_id,
+            application_id,
+            data_id: None,
+            version: pkg.version,
+            kind,
+            required_system_version: None,
+            meta,
+            contents: Vec::new(),
+            tickets: HashMap::new(),
+            nacp,
+            icon: if kind == TitleKind::Dlc { None } else { icon.clone() },
+            source: source.clone(),
+            source_kind: ContainerKind::Nup,
+            source_complete: true,
+            warnings: Vec::new(),
+            nup_package: Some(i),
+        });
+    }
+    Ok(titles)
+}
+
+/// Extracts titles read from NUPs to a folder, the same layout as [`crate::extract::extract_game`]: the newest
+/// of the game's packages (the update, which holds the whole game, else the base game) into `out`, the game's
+/// control data into `out/control`, and with `include_dlc` each DLC's files into `<out> DLC/<id>`.
+pub(crate) fn extract_nup(
+    titles: &[&Title],
+    out: &Path,
+    opts: &ExtractOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Vec<PathBuf>> {
+    let wanted: Vec<&Title> = titles
+        .iter()
+        .copied()
+        .filter(|t| opts.include_dlc || matches!(t.kind, TitleKind::Base | TitleKind::Update))
+        .collect();
+    if let Some(t) = wanted.iter().find(|t| !t.from_nup()) {
+        return Err(Error::Unsupported(format!(
+            "{} can't be extracted together with a game in a NUP. Build a NUP with both first, then extract that",
+            file_name(&t.source)
+        )));
+    }
+    let game = *wanted
+        .iter()
+        .find(|t| t.kind == TitleKind::Update)
+        .or_else(|| wanted.iter().find(|t| t.kind == TitleKind::Base))
+        .ok_or_else(|| Error::Unsupported("no base game selected, so there's nothing to extract".into()))?;
+    let dlc: Vec<&Title> = wanted.iter().copied().filter(|t| t.kind == TitleKind::Dlc).collect();
+
+    let mut outs = vec![out.to_path_buf()];
+    if !dlc.is_empty() {
+        outs.push(dlc_path(out));
+    }
+    let partials = prepare_outputs(&outs, opts)?;
+    let result = (|| {
+        let mut nups: HashMap<PathBuf, Nup> = HashMap::new();
+        for t in std::iter::once(game).chain(dlc.iter().copied()) {
+            if !nups.contains_key(t.source.as_ref()) {
+                nups.insert(t.source.as_ref().clone(), Nup::open(&t.source)?);
+            }
+        }
+        // (title, folder it goes in)
+        let jobs: Vec<(&Title, PathBuf)> = std::iter::once((game, partials[0].clone()))
+            .chain(dlc.iter().map(|t| (*t, partials[1].join(format!("{:016X}", t.title_id)))))
+            .collect();
+        let total: u64 = jobs.iter().map(|(t, _)| t.size(false)).sum();
+        let mut done = 0u64;
+        progress(Progress::Bytes { done, total });
+        for (t, dest) in &jobs {
+            let nup = nups.get_mut(t.source.as_ref()).expect("opened");
+            let p = t.nup_package.expect("from a NUP");
+            progress(Progress::Log(format!("Extracting {} {:016X}", t.kind.label(), t.title_id)));
+            fs::create_dir_all(dest)?;
+            for (path, f) in nup.tree(p) {
+                if path.iter().any(|c| c.is_empty() || c == "." || c == ".." || c.contains(['/', '\\', '\0', ':'])) {
+                    return fmt_err(format!(
+                        "the NUP holds a file name that isn't safe to write: {:?}",
+                        path.join("/")
+                    ));
+                }
+                let target = dest.join(path.iter().collect::<PathBuf>());
+                let Some(f) = f else {
+                    fs::create_dir_all(&target)?;
+                    continue;
+                };
+                let file = File::create(&target).map_err(|e| Error::File { path: target.clone(), source: e })?;
+                let mut w = BufWriter::new(file);
+                nup.read_to(f, &mut w, cancel, &mut |n| {
+                    done += n;
+                    progress(Progress::Bytes { done, total });
+                })?;
+                w.flush().map_err(|e| Error::File { path: target.clone(), source: e })?;
+            }
+        }
+        // The game's control data, from the meta blocks.
+        let nup = nups.get_mut(game.source.as_ref()).expect("opened");
+        let (mut nacp, mut icon) = (None, None);
+        for p in std::iter::once(game.nup_package.unwrap()).chain(0..nup.packages.len()) {
+            for (ty, data) in nup.meta(p)? {
+                match ty {
+                    META_NACP if nacp.is_none() => nacp = Some(data),
+                    META_ICON if icon.is_none() => icon = Some(data),
+                    _ => {}
+                }
+            }
+        }
+        if nacp.is_some() || icon.is_some() {
+            let control = partials[0].join("control");
+            fs::create_dir_all(&control)?;
+            if let Some(n) = &nacp {
+                fs::write(control.join("control.nacp"), n)?;
+            }
+            if let Some(i) = &icon {
+                let lang = nacp.as_deref().and_then(Nacp::parse).map_or(0, |n| n.language);
+                fs::write(control.join(&crate::nacp::icon_names(lang)[0]), i)?;
+            }
+        }
+        Ok(())
+    })();
+    finish_outputs(result, &partials, &outs)?;
+    Ok(outs)
 }
 
 /// A summary of what a NUP holds, for tests and the command line: per package, its files by path.
@@ -1132,6 +1500,8 @@ mod tests {
             assert!(nup.meta(2).unwrap().is_empty());
         }
 
+        nup_as_input(&tmp, &keys, &selected);
+
         // Without a base game there's nothing to pack.
         let no_base: Vec<&Title> = selected.iter().copied().filter(|t| t.kind != TitleKind::Base).collect();
         let err = build_nup(
@@ -1156,6 +1526,145 @@ mod tests {
         .expect_err("not cancelled");
         assert!(matches!(err, Error::Cancelled), "{err}");
         assert!(!out.exists() && !sibling_path(&out, ".partial").exists() && !temp_path(&out).exists());
+    }
+
+    /// Everything under `root`: files by path relative to it ('/'-separated).
+    fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let rel = format!("{prefix}{}", e.file_name().to_string_lossy());
+                if e.file_type().unwrap().is_dir() {
+                    walk(&e.path(), &format!("{rel}/"), out);
+                } else {
+                    out.insert(rel, fs::read(e.path()).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, "", &mut out);
+        out
+    }
+
+    /// Reads NUPs back as input (`selected`: the base game, update and DLC from NSPs): scanning, extracting, and
+    /// making a new NUP with DLC added.
+    fn nup_as_input(tmp: &TempDir, keys: &Keys, selected: &[&Title]) {
+        let never = AtomicBool::new(false);
+        let game_only: Vec<&Title> = selected.iter().copied().filter(|t| t.kind != TitleKind::Dlc).collect();
+        let dlc_nsp: Vec<&Title> = selected.iter().copied().filter(|t| t.kind == TitleKind::Dlc).collect();
+        let full = tmp.path().join("out-true.nup");
+        let game_nup = tmp.path().join("game only.nup");
+        build_nup(keys, &game_only, &game_nup, &NupOptions::default(), &never, &mut |_| {}).unwrap();
+
+        // Scanned, a NUP is one title per package, with the game's name, icon and versions.
+        let titles = scan::scan_file(&full, keys).expect("scanning the NUP");
+        let got: Vec<_> = titles.iter().map(|t| (t.kind, t.title_id, t.application_id, t.version)).collect();
+        assert_eq!(
+            got,
+            [
+                (TitleKind::Base, APP_ID, APP_ID, 0),
+                (TitleKind::Update, UPDATE_ID, APP_ID, UPDATE_VERSION),
+                (TitleKind::Dlc, DLC_ID, APP_ID, 0)
+            ]
+        );
+        assert!(titles.iter().all(|t| t.from_nup() && t.source_kind == ContainerKind::Nup));
+        assert_eq!(titles[0].display_version(), Some("1.0.0"));
+        assert_eq!(titles[1].display_version(), Some("1.1.0"));
+        let games = plan::group(titles.clone());
+        assert_eq!(games.len(), 1);
+        assert_eq!((games[0].name.as_str(), games[0].publisher.as_str()), ("Test Game", "Test Publisher"));
+        assert_eq!(games[0].icon, selected[1].icon);
+        let from_nup: Vec<&Title> = games[0].titles.iter().collect();
+        for (t, nsp) in from_nup.iter().zip(selected) {
+            assert!(t.size(false) > 0);
+            assert_eq!(t.kind, nsp.kind);
+        }
+
+        // Extracting the NUP gives what extracting the NSPs gives, but for the boot logo, which a NUP doesn't keep.
+        let opts = ExtractOptions { include_dlc: true, overwrite: false };
+        let from_nsps = tmp.path().join("x").join("from nsps");
+        crate::extract::extract_game(keys, selected, &from_nsps, &opts, &never, &mut |_| {}).unwrap();
+        let out = tmp.path().join("x").join("from nup");
+        let mut last = None;
+        let written = crate::extract::extract_game(keys, &from_nup, &out, &opts, &never, &mut |p| {
+            if let Progress::Bytes { done, total } = p {
+                last = Some((done, total));
+            }
+        })
+        .expect("extracting the NUP");
+        assert_eq!(written, [out.clone(), dlc_path(&out)]);
+        let (done, total) = last.unwrap();
+        assert_eq!(done, total);
+        let mut want = snapshot(&from_nsps);
+        want.retain(|k, _| !k.starts_with("logo/"));
+        assert_eq!(snapshot(&out), want);
+        assert_eq!(snapshot(&dlc_path(&out)), snapshot(&dlc_path(&from_nsps)));
+        assert!(!sibling_path(&out, ".partial").exists());
+
+        // XCIs and NSPs need NCAs, which a NUP doesn't have.
+        let err = crate::build::build_xci(
+            keys,
+            &from_nup,
+            &tmp.path().join("x.xci"),
+            &Default::default(),
+            &never,
+            &mut |_| {},
+        )
+        .expect_err("built an XCI from a NUP");
+        assert!(err.to_string().contains("NUP"), "{err}");
+
+        // The game-only NUP and the DLC's NSP: a new NUP with the game's files copied as they are and the DLC added.
+        let mut titles = scan::scan_file(&game_nup, keys).unwrap();
+        titles.extend(dlc_nsp.iter().map(|t| (*t).clone()));
+        let games = plan::group(titles);
+        assert_eq!(games.len(), 1);
+        let chosen: Vec<&Title> = games[0].titles.iter().collect();
+        assert_eq!(chosen.len(), 3);
+        let added = tmp.path().join("with dlc.nup");
+        let mut logs = Vec::new();
+        build_nup(keys, &chosen, &added, &NupOptions { compress: false, ..Default::default() }, &never, &mut |p| {
+            if let Progress::Log(m) = p {
+                logs.push(m)
+            }
+        })
+        .expect("adding DLC to a NUP");
+        assert!(logs.iter().any(|m| m.starts_with("Copying the base game")), "{logs:?}");
+        assert!(logs.iter().any(|m| m.starts_with("Packing the DLC")), "{logs:?}");
+        let mut new = Nup::open(&added).unwrap();
+        let mut old = Nup::open(&game_nup).unwrap();
+        let mut reference = Nup::open(&full).unwrap();
+        for p in 0..3 {
+            assert_eq!(contents(&mut new, p), contents(&mut reference, p), "package {p}");
+        }
+        for p in 0..2 {
+            assert_eq!(new.meta_bytes(p).unwrap(), old.meta_bytes(p).unwrap());
+            // Copied as stored: still compressed although this NUP was made without compressing.
+            let (nf, of) = (list_files(&new)[p].clone(), list_files(&old)[p].clone());
+            assert_eq!(nf.keys().collect::<Vec<_>>(), of.keys().collect::<Vec<_>>());
+            for (path, i) in &nf {
+                let (a, b) = (&new.files[*i], &old.files[of[path]]);
+                assert_eq!((a.codec, a.extent_size, a.sha256), (b.codec, b.extent_size, b.sha256), "{path}");
+            }
+        }
+        let files = list_files(&new);
+        let text = &new.files[files[0]["romfs/data/text.txt"]];
+        assert_eq!(text.codec, CODEC_ZSTD);
+        assert_eq!(
+            new.files[files[0]["romfs/data/big.bin"]].extent_offset,
+            new.files[files[1]["romfs/data/big.bin"]].extent_offset
+        );
+
+        // An update from an NSP can't be applied to a game in a NUP.
+        let mut titles = scan::scan_file(&game_nup, keys).unwrap();
+        titles.retain(|t| t.kind == TitleKind::Base);
+        titles.push(selected[1].clone());
+        let mixed: Vec<&Title> = titles.iter().collect();
+        let err = build_nup(keys, &mixed, &tmp.path().join("mixed.nup"), &NupOptions::default(), &never, &mut |_| {})
+            .expect_err("applied an NSP update to a NUP");
+        assert!(err.to_string().contains("can't be applied"), "{err}");
+        let err = crate::extract::extract_game(keys, &mixed, &tmp.path().join("mixed"), &opts, &never, &mut |_| {})
+            .expect_err("extracted a mix");
+        assert!(err.to_string().contains("NUP"), "{err}");
     }
 
     #[test]

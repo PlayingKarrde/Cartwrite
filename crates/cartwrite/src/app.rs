@@ -183,9 +183,50 @@ struct GameView {
 }
 
 impl GameView {
+    /// What this card makes: its own choice, else the default at the bottom, except that a game in a NUP that the
+    /// default can't be made from is extracted to a folder.
+    fn card_format(&self, default: Format) -> Format {
+        match self.format {
+            Some(f) => f,
+            None if !self.can_make(default) && self.chosen().iter().all(|t| t.from_nup()) => Format::Folder,
+            None => default,
+        }
+    }
+
     /// True if `f` can be made from the selected titles.
     fn can_make(&self, f: Format) -> bool {
-        !self.chosen().is_empty() && (!f.needs_base() || self.has_base())
+        self.cannot_make(f).is_none()
+    }
+
+    /// Why `f` can't be made from the selected titles, if it can't.
+    fn cannot_make(&self, f: Format) -> Option<&'static str> {
+        let chosen = self.chosen();
+        if chosen.is_empty() {
+            return Some("Nothing is selected under Contents");
+        }
+        let from_nup = chosen.iter().any(|t| t.from_nup());
+        match f {
+            Format::Xci | Format::Nsps if from_nup => {
+                Some("A NUP holds the game's decrypted files, not the NCAs an XCI or NSP is made of")
+            }
+            Format::Folder
+                if from_nup
+                    && !chosen
+                        .iter()
+                        .filter(|t| matches!(t.kind, TitleKind::Base | TitleKind::Update))
+                        .all(|t| t.from_nup()) =>
+            {
+                Some(
+                    "A game in a NUP can't be extracted together with NSPs or XCIs. Build a NUP with all of them first",
+                )
+            }
+            Format::Folder if from_nup => {
+                (!chosen.iter().any(|t| matches!(t.kind, TitleKind::Base | TitleKind::Update)))
+                    .then_some("Needs the base game")
+            }
+            _ if f.needs_base() && !self.has_base() => Some("Needs the base game"),
+            _ => None,
+        }
     }
 
     /// Rough number of bytes making `f` writes, for the progress bar until the real number is known.
@@ -1793,19 +1834,14 @@ fn card_controls(
     default_format: Format,
     retry: bool,
 ) -> Option<Format> {
-    let mut format = g.format.unwrap_or(default_format);
+    let mut format = g.card_format(default_format);
     let can = !busy && g.can_make(format);
     let text = if retry { "Retry" } else { format.card_button() };
-    let tip = if g.chosen().is_empty() {
-        "Nothing is selected under Contents"
-    } else if !g.can_make(format) {
-        "Needs the base game"
-    } else {
-        format.description()
-    };
+    let tip = g.cannot_make(format).unwrap_or(format.description());
     let clicked = theme::secondary_button(ui, can, text).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
-    if theme::dropdown(ui, !busy, &mut format, &Format::options(), "What to make from this game") {
-        g.format = (format != default_format).then_some(format);
+    let shown = format;
+    if theme::dropdown(ui, !busy, &mut format, &Format::options(), "What to make from this game") && format != shown {
+        g.format = Some(format);
     }
     clicked.then_some(format)
 }
@@ -1995,9 +2031,9 @@ fn game_card(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // What the card's button makes, and where.
-                let (name, hover) = match g.format.unwrap_or(default_format) {
+                let (name, hover) = match g.card_format(default_format) {
                     Format::Xci | Format::Nup => {
-                        let ext = if g.format.unwrap_or(default_format) == Format::Nup { "nup" } else { "xci" };
+                        let ext = if g.card_format(default_format) == Format::Nup { "nup" } else { "xci" };
                         let out = out_dir.join(format!("{}.{ext}", g.file_stem()));
                         (out.file_name().unwrap_or_default().to_string_lossy().into_owned(), out.display().to_string())
                     }

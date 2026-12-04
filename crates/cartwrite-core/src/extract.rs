@@ -126,31 +126,16 @@ pub fn extract_game(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<PathBuf>> {
+    if titles.iter().any(|t| t.from_nup()) {
+        return crate::nup::extract_nup(titles, out, opts, cancel, progress);
+    }
     let parts = plan_parts(keys, titles, opts)?;
     // The game folder, and the DLC folder when there is DLC to write.
     let mut outs = vec![out.to_path_buf()];
     if parts.iter().any(|p| p.dlc) {
         outs.push(dlc_path(out));
     }
-    for (o, looks_right) in outs.iter().zip([looks_like_extraction as fn(&Path) -> bool, looks_like_dlc_extraction]) {
-        if o.exists() {
-            if !opts.overwrite {
-                return Err(Error::Unsupported(format!("{} already exists", o.display())));
-            }
-            if !looks_right(o) {
-                return Err(Error::Unsupported(format!(
-                    "{} already exists and doesn't look like an earlier extraction, so it won't be replaced",
-                    o.display()
-                )));
-            }
-        }
-    }
-    let partials: Vec<PathBuf> = outs.iter().map(|o| partial_path(o)).collect();
-    for partial in &partials {
-        if partial.exists() {
-            fs::remove_dir_all(partial)?;
-        }
-    }
+    let partials = prepare_outputs(&outs, opts)?;
     let temp = temp_path(out);
     if temp.exists() {
         fs::remove_dir_all(&temp)?;
@@ -215,19 +200,50 @@ pub fn extract_game(
 
     // The restored NCAs are only needed while extracting.
     let _ = fs::remove_dir_all(&temp);
+    finish_outputs(result, &partials, &outs)?;
+    Ok(outs)
+}
+
+/// Checks that the folders `outs` (the game's, then the DLC's) can be written, and returns the `.partial`
+/// folders to write them in first.
+pub(crate) fn prepare_outputs(outs: &[PathBuf], opts: &ExtractOptions) -> Result<Vec<PathBuf>> {
+    for (o, looks_right) in outs.iter().zip([looks_like_extraction as fn(&Path) -> bool, looks_like_dlc_extraction]) {
+        if o.exists() {
+            if !opts.overwrite {
+                return Err(Error::Unsupported(format!("{} already exists", o.display())));
+            }
+            if !looks_right(o) {
+                return Err(Error::Unsupported(format!(
+                    "{} already exists and doesn't look like an earlier extraction, so it won't be replaced",
+                    o.display()
+                )));
+            }
+        }
+    }
+    let partials: Vec<PathBuf> = outs.iter().map(|o| partial_path(o)).collect();
+    for partial in &partials {
+        if partial.exists() {
+            fs::remove_dir_all(partial)?;
+        }
+    }
+    Ok(partials)
+}
+
+/// Moves the `.partial` folders into place once `result` says everything was written, or removes them.
+pub(crate) fn finish_outputs(result: Result<()>, partials: &[PathBuf], outs: &[PathBuf]) -> Result<()> {
     if let Err(e) = result {
-        for partial in &partials {
+        for partial in partials {
             let _ = fs::remove_dir_all(partial);
         }
         return Err(e);
     }
-    for (partial, o) in partials.iter().zip(&outs) {
+    for (partial, o) in partials.iter().zip(outs) {
         if o.exists() {
             fs::remove_dir_all(o)?;
         }
         fs::rename(partial, o)?;
     }
-    Ok(outs)
+    Ok(())
 }
 
 /// Works out which NCA sections go where, checking up front for anything unsupported so
