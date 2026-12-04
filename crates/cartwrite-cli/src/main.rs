@@ -5,6 +5,7 @@
 //!   cartwrite-cli build [-o DIR] [--no-rsv] [--fat32] [--deltas] [--keys FILE] <files/folders...>
 //!   cartwrite-cli nsp   [-o DIR] [--no-rsv] [--deltas] [--keys FILE] <files/folders...>
 //!   cartwrite-cli extract [-o DIR] [--with-dlc] [--overwrite] [--keys FILE] <files/folders...>
+//!   cartwrite-cli nup   [-o DIR] [--no-compress] [--keys FILE] <files/folders...>
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -12,6 +13,7 @@ use std::time::Instant;
 
 use cartwrite_core::build::{build_nsp, build_xci, BuildOptions, Progress};
 use cartwrite_core::extract::{extract_game, ExtractOptions};
+use cartwrite_core::nup::{build_nup, NupOptions};
 use cartwrite_core::plan::{group, output_stem, title_stem};
 use cartwrite_core::regions::{self, Region};
 use cartwrite_core::rsv::format_rsv;
@@ -24,7 +26,8 @@ const USAGE: &str = "usage: cartwrite-cli info [--regions | --regions-from URL|D
        cartwrite-cli check [--titledb URL|FILE] [--refresh] <files...>
        cartwrite-cli build [-o DIR] [--no-rsv] [--fat32] [--deltas] [--keys FILE] <files...>
        cartwrite-cli nsp [-o DIR] [--no-rsv] [--deltas] [--keys FILE] <files...>
-       cartwrite-cli extract [-o DIR] [--with-dlc] [--overwrite] [--keys FILE] <files...>";
+       cartwrite-cli extract [-o DIR] [--with-dlc] [--overwrite] [--keys FILE] <files...>
+       cartwrite-cli nup [-o DIR] [--no-compress] [--keys FILE] <files...>";
 
 fn main() {
     match run() {
@@ -45,6 +48,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut keys_path: Option<PathBuf> = None;
     let mut opts = BuildOptions::default();
     let mut extract_opts = ExtractOptions::default();
+    let mut nup_opts = NupOptions::default();
     let mut titledb_source = DEFAULT_SOURCE.to_string();
     let mut refresh = false;
     let mut regions_source: Option<String> = None;
@@ -58,6 +62,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             "--deltas" => opts.include_deltas = true,
             "--with-dlc" => extract_opts.include_dlc = true,
             "--overwrite" => extract_opts.overwrite = true,
+            "--no-compress" => nup_opts.compress = false,
             "--titledb" => titledb_source = args.next().ok_or("--titledb needs a URL or file")?,
             "--refresh" => refresh = true,
             "--regions" => regions_source = Some(regions::DEFAULT_SOURCE.into()),
@@ -66,7 +71,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             _ => inputs.push(PathBuf::from(a)),
         }
     }
-    if !matches!(cmd.as_str(), "info" | "check" | "build" | "nsp" | "extract") || inputs.is_empty() {
+    if !matches!(cmd.as_str(), "info" | "check" | "build" | "nsp" | "extract" | "nup") || inputs.is_empty() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
@@ -191,6 +196,28 @@ Writing {}",
                         eprintln!("  failed: {e}");
                         all_ok = false;
                     }
+                }
+            }
+        }
+    } else if cmd == "nup" {
+        let cancel = AtomicBool::new(false);
+        for g in &games {
+            let sel: Vec<&Title> = g.titles.iter().collect();
+            let dir = out_dir.clone().unwrap_or_else(|| PathBuf::from("output"));
+            let path = dir.join(format!("{}.nup", output_stem(&g.name, g.application_id, &sel)));
+            println!(
+                "
+Packing {}",
+                path.display()
+            );
+            let start = Instant::now();
+            let result = build_nup(&keys, &sel, &path, &nup_opts, &cancel, &mut print_progress());
+            eprintln!();
+            match result {
+                Ok(_) => println!("  done in {:.1}s", start.elapsed().as_secs_f64()),
+                Err(e) => {
+                    eprintln!("  failed: {e}");
+                    all_ok = false;
                 }
             }
         }

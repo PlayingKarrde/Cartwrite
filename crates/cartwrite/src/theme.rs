@@ -347,7 +347,10 @@ fn install_fonts(ctx: &egui::Context) {
             "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
         ],
-        &["/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"],
+        &[
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ],
     ];
 
     let load = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
@@ -416,6 +419,50 @@ pub fn primary_button_sized(ui: &mut Ui, enabled: bool, text: &str, min_size: Ve
 pub fn secondary_button(ui: &mut Ui, enabled: bool, text: impl Into<WidgetText>) -> Response {
     let r = palette(ui).button_radius;
     ui.add_enabled(enabled, egui::Button::new(text).corner_radius(r).min_size(Vec2::new(0.0, 34.0)))
+}
+
+/// A button showing the current choice that opens a menu of `options` (value, label, description). The
+/// description is shown under each label in the menu. Returns true if the value changed.
+pub fn dropdown<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    enabled: bool,
+    value: &mut T,
+    options: &[(T, &str, &str)],
+    tooltip: &str,
+) -> bool {
+    let p = palette(ui);
+    let current = options.iter().find(|o| o.0 == *value).map_or("", |o| o.1);
+    let resp = secondary_button(ui, enabled, format!("{current}  ⏷"));
+    let resp = if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) };
+    let mut changed = false;
+    egui::Popup::menu(&resp).width(260.0).show(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (opt, label, hint) in options {
+            let selected = *opt == *value;
+            let mut text = egui::text::LayoutJob::default();
+            RichText::new(*label).font(semibold(14.0)).color(p.text).append_to(
+                &mut text,
+                ui.style(),
+                egui::FontSelection::Default,
+                egui::Align::Min,
+            );
+            if !hint.is_empty() {
+                RichText::new(format!(
+                    "
+{hint}"
+                ))
+                .size(12.0)
+                .color(p.text_dim)
+                .append_to(&mut text, ui.style(), egui::FontSelection::Default, egui::Align::Min);
+            }
+            text.wrap.max_width = 240.0;
+            if ui.add(egui::Button::selectable(selected, text)).clicked() && !selected {
+                *value = *opt;
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 /// Borderless button that only shows a background on hover.

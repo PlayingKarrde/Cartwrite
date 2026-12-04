@@ -1,10 +1,10 @@
-//! Background threads for scanning inputs, building XCIs and extracting games.
+//! Background threads for scanning inputs and for making XCIs, NUPs, NSPs and folders from games.
 //!
 //! Each file / job runs under `catch_unwind`, so a parser panic on a corrupt file is
 //! reported as an error instead of killing the thread and leaving the UI waiting forever.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use cartwrite_core::build::{build_nsp, build_xci, BuildOptions, Progress};
 use cartwrite_core::extract::{extract_game, ExtractOptions};
+use cartwrite_core::nup::{build_nup, NupOptions};
 use cartwrite_core::plan::title_stem;
 use cartwrite_core::regions::{self, Region, RegionDb};
 use cartwrite_core::scan::{collect_files, scan_file, Title};
@@ -82,12 +83,22 @@ pub fn spawn_regions(ctx: eframe::egui::Context, source: String, force: bool) ->
     rx
 }
 
-pub struct BuildJob {
+/// What to make from one game.
+pub enum Task {
+    /// One XCI. `delete_after`: source XCIs to delete once it is written.
+    Xci { output: PathBuf, delete_after: Vec<PathBuf> },
+    /// One NUP file.
+    Nup { output: PathBuf },
+    /// Each title to an NSP of its own in `dir`, named after the game `name`.
+    Nsps { dir: PathBuf, name: String },
+    /// The game's files to the folder `output` (DLC next to it, see [`cartwrite_core::extract::dlc_path`]).
+    Extract { output: PathBuf, opts: ExtractOptions },
+}
+
+pub struct WorkItem {
     pub application_id: u64,
     pub titles: Vec<Title>,
-    pub output: PathBuf,
-    /// Source XCIs to delete once this job succeeds.
-    pub delete_after: Vec<PathBuf>,
+    pub task: Task,
 }
 
 pub enum BuildMsg {
@@ -98,40 +109,35 @@ pub enum BuildMsg {
     AllDone,
 }
 
-pub fn spawn_build(
+/// Runs the work items one after another until they are done or one is cancelled.
+pub fn spawn_jobs(
     ctx: eframe::egui::Context,
     keys: Arc<Keys>,
-    jobs: Vec<BuildJob>,
+    items: Vec<WorkItem>,
     opts: BuildOptions,
+    nup_opts: NupOptions,
     cancel: Arc<AtomicBool>,
 ) -> Receiver<BuildMsg> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        for job in jobs {
-            let id = job.application_id;
+        for item in items {
+            let id = item.application_id;
             let _ = tx.send(BuildMsg::Started(id));
-            let refs: Vec<&Title> = job.titles.iter().collect();
             let mut last = Instant::now();
-            let result = guarded(|| {
-                build_xci(&keys, &refs, &job.output, &opts, &cancel, &mut |p| {
-                    let throttle = matches!(p, Progress::Bytes { done, total } if done != total);
-                    if throttle && last.elapsed().as_millis() < 100 {
-                        return;
-                    }
-                    last = Instant::now();
-                    let _ = tx.send(BuildMsg::Progress(id, p));
-                    ctx.request_repaint();
-                })
-            });
-            let msg = match result {
-                Ok(written) => {
-                    for p in &job.delete_after {
-                        if !written.contains(p) {
-                            let _ = std::fs::remove_file(p);
-                        }
-                    }
-                    BuildMsg::Finished(id, Ok(written))
+            let mut report = |p: Progress| {
+                // The first byte count (0 of the total) always goes through: it tells the UI that reading is over
+                // and writing has started.
+                let throttle = matches!(p, Progress::Bytes { done, total } if done != total && done != 0);
+                if throttle && last.elapsed().as_millis() < 100 {
+                    return;
                 }
+                last = Instant::now();
+                let _ = tx.send(BuildMsg::Progress(id, p));
+                ctx.request_repaint();
+            };
+            let result = guarded(|| run(&keys, &item, &opts, &nup_opts, &cancel, &mut report));
+            let msg = match result {
+                Ok(written) => BuildMsg::Finished(id, Ok(written)),
                 Err(Error::Cancelled) => BuildMsg::Cancelled(id),
                 Err(e) => BuildMsg::Finished(id, Err(e.to_string())),
             };
@@ -148,110 +154,68 @@ pub fn spawn_build(
     rx
 }
 
-pub struct NspJob {
-    pub application_id: u64,
-    pub name: String,
-    pub titles: Vec<Title>,
-    /// Folder the NSPs are written to.
-    pub dir: PathBuf,
-}
-
-/// Writes every title of one game to its own NSP. Reports through the same messages as [`spawn_build`];
-/// the byte counts run across all files so the bar fills once.
-pub fn spawn_nsps(
-    ctx: eframe::egui::Context,
-    keys: Arc<Keys>,
-    job: NspJob,
-    opts: BuildOptions,
-    cancel: Arc<AtomicBool>,
-) -> Receiver<BuildMsg> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let id = job.application_id;
-        let _ = tx.send(BuildMsg::Started(id));
-        let sizes: Vec<u64> = job.titles.iter().map(|t| t.size(opts.include_deltas)).collect();
-        let grand: u64 = sizes.iter().sum();
-        let mut last = Instant::now();
-        let result = guarded(|| {
+fn run(
+    keys: &Keys,
+    item: &WorkItem,
+    opts: &BuildOptions,
+    nup_opts: &NupOptions,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(Progress),
+) -> Result<Vec<PathBuf>, Error> {
+    let refs: Vec<&Title> = item.titles.iter().collect();
+    match &item.task {
+        Task::Xci { output, delete_after } => {
+            let written = build_xci(keys, &refs, output, opts, cancel, report)?;
+            for p in delete_after {
+                if !written.contains(p) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            Ok(written)
+        }
+        Task::Nup { output } => {
+            not_a_source(output, &item.titles)?;
+            build_nup(keys, &refs, output, nup_opts, cancel, report)
+        }
+        Task::Nsps { dir, name } => {
+            // The byte counts run across all files so the bar fills once.
+            let opts = BuildOptions { split_fat32: false, ..opts.clone() };
+            let sizes: Vec<u64> = item.titles.iter().map(|t| t.size(opts.include_deltas)).collect();
+            let grand: u64 = sizes.iter().sum();
+            let paths: Vec<PathBuf> =
+                item.titles.iter().map(|t| dir.join(format!("{}.nsp", title_stem(name, t)))).collect();
+            for p in &paths {
+                not_a_source(p, &item.titles)?;
+            }
             let mut written = Vec::new();
             let mut before = 0u64;
-            for (t, size) in job.titles.iter().zip(&sizes) {
-                let path = job.dir.join(format!("{}.nsp", title_stem(&job.name, t)));
-                written.extend(build_nsp(&keys, t, &path, &opts, &cancel, &mut |p| {
-                    let p = match p {
+            for ((t, size), path) in item.titles.iter().zip(&sizes).zip(&paths) {
+                written.extend(build_nsp(keys, t, path, &opts, cancel, &mut |p| {
+                    report(match p {
                         Progress::Bytes { done, .. } => {
                             Progress::Bytes { done: before + done.min(*size), total: grand }
                         }
                         log => log,
-                    };
-                    let throttle = matches!(p, Progress::Bytes { done, total } if done != total);
-                    if throttle && last.elapsed().as_millis() < 100 {
-                        return;
-                    }
-                    last = Instant::now();
-                    let _ = tx.send(BuildMsg::Progress(id, p));
-                    ctx.request_repaint();
+                    })
                 })?);
                 before += size;
             }
             Ok(written)
-        });
-        let msg = match result {
-            Ok(paths) => BuildMsg::Finished(id, Ok(paths)),
-            Err(Error::Cancelled) => BuildMsg::Cancelled(id),
-            Err(e) => BuildMsg::Finished(id, Err(e.to_string())),
-        };
-        let _ = tx.send(msg);
-        let _ = tx.send(BuildMsg::AllDone);
-        ctx.request_repaint();
-    });
-    rx
+        }
+        Task::Extract { output, opts } => extract_game(keys, &refs, output, opts, cancel, report),
+    }
 }
 
-pub struct ExtractJob {
-    pub application_id: u64,
-    pub titles: Vec<Title>,
-    /// The game folder to create (DLC goes next to it, see [`cartwrite_core::extract::dlc_path`]).
-    pub output: PathBuf,
-    pub opts: ExtractOptions,
-}
-
-/// Extracts one game to a folder. Reports through the same messages as [`spawn_build`].
-pub fn spawn_extract(
-    ctx: eframe::egui::Context,
-    keys: Arc<Keys>,
-    job: ExtractJob,
-    cancel: Arc<AtomicBool>,
-) -> Receiver<BuildMsg> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let id = job.application_id;
-        let _ = tx.send(BuildMsg::Started(id));
-        let refs: Vec<&Title> = job.titles.iter().collect();
-        let mut last = Instant::now();
-        let result = guarded(|| {
-            extract_game(&keys, &refs, &job.output, &job.opts, &cancel, &mut |p| {
-                // The first byte count (0 of the total) always goes through: it tells the UI the
-                // listing is over and the writing has started.
-                let throttle = matches!(p, Progress::Bytes { done, total } if done != total && done != 0);
-                if throttle && last.elapsed().as_millis() < 100 {
-                    return;
-                }
-                last = Instant::now();
-                let _ = tx.send(BuildMsg::Progress(id, p));
-                ctx.request_repaint();
-            })
-        });
-        let msg = match result {
-            Ok(paths) => BuildMsg::Finished(id, Ok(paths)),
-            Err(Error::Cancelled) => BuildMsg::Cancelled(id),
-            Err(e) => BuildMsg::Finished(id, Err(e.to_string())),
-        };
-        let _ = tx.send(msg);
-        let _ = tx.send(BuildMsg::AllDone);
-        ctx.request_repaint();
-    });
-    rx
+/// Refuses to write over one of the files a game is read from.
+fn not_a_source(path: &Path, titles: &[Title]) -> Result<(), Error> {
+    let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+    if titles.iter().any(|t| same(path, &t.source)) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return Err(Error::Unsupported(format!(
+            "{name} is one of the files it would be made from, so it won't be overwritten. Choose another folder."
+        )));
+    }
+    Ok(())
 }
 
 /// Runs `f`, turning a panic into an error value.

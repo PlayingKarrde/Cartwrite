@@ -13,6 +13,7 @@ pub mod keys;
 pub mod nacp;
 pub mod nca;
 pub mod ncz;
+pub mod nup;
 pub mod plan;
 pub mod regions;
 pub mod romfs;
