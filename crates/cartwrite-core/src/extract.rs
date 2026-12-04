@@ -57,7 +57,7 @@ pub struct ExtractOptions {
 
 /// One section of one NCA.
 #[derive(Clone, Copy)]
-struct SectionRef<'a> {
+pub(crate) struct SectionRef<'a> {
     title: &'a Title,
     nca: &'a NcaRef,
     section: usize,
@@ -65,7 +65,7 @@ struct SectionRef<'a> {
 
 /// Where a part's files are read from.
 #[derive(Clone, Copy)]
-enum Source<'a> {
+pub(crate) enum Source<'a> {
     /// One NCA section, read as it is.
     Plain(SectionRef<'a>),
     /// An update's RomFS section applied to the base game's section with the same index
@@ -83,7 +83,7 @@ impl<'a> Source<'a> {
     }
 
     /// The NCAs this source reads.
-    fn ncas(&self) -> Vec<&'a NcaRef> {
+    pub(crate) fn ncas(&self) -> Vec<&'a NcaRef> {
         match *self {
             Self::Plain(r) => vec![r.nca],
             Self::Patched { base, update } => base.map(|b| b.nca).into_iter().chain([update.nca]).collect(),
@@ -92,23 +92,23 @@ impl<'a> Source<'a> {
 }
 
 /// One section to extract and where its files go (relative to the output folder).
-struct Part<'a> {
-    source: Source<'a>,
+pub(crate) struct Part<'a> {
+    pub(crate) source: Source<'a>,
     /// [`FS_PFS0`] or [`FS_ROMFS`].
-    fs_type: u8,
+    pub(crate) fs_type: u8,
     /// Relative to the DLC folder for DLC, else to the game folder.
-    dest: PathBuf,
-    dlc: bool,
+    pub(crate) dest: PathBuf,
+    pub(crate) dlc: bool,
 }
 
 /// What a part contains, found in the listing pass.
-enum Listing {
+pub(crate) enum Listing {
     Pfs0(Vec<Entry>),
     Romfs(RomfsTree),
 }
 
 impl Listing {
-    fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         match self {
             Self::Pfs0(entries) => entries.iter().map(|e| e.size).sum(),
             Self::Romfs(tree) => tree.files.iter().map(|f| f.size).sum(),
@@ -126,31 +126,16 @@ pub fn extract_game(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<PathBuf>> {
+    if titles.iter().any(|t| t.from_nup()) {
+        return crate::nup::extract_nup(titles, out, opts, cancel, progress);
+    }
     let parts = plan_parts(keys, titles, opts)?;
     // The game folder, and the DLC folder when there is DLC to write.
     let mut outs = vec![out.to_path_buf()];
     if parts.iter().any(|p| p.dlc) {
         outs.push(dlc_path(out));
     }
-    for (o, looks_right) in outs.iter().zip([looks_like_extraction as fn(&Path) -> bool, looks_like_dlc_extraction]) {
-        if o.exists() {
-            if !opts.overwrite {
-                return Err(Error::Unsupported(format!("{} already exists", o.display())));
-            }
-            if !looks_right(o) {
-                return Err(Error::Unsupported(format!(
-                    "{} already exists and doesn't look like an earlier extraction, so it won't be replaced",
-                    o.display()
-                )));
-            }
-        }
-    }
-    let partials: Vec<PathBuf> = outs.iter().map(|o| partial_path(o)).collect();
-    for partial in &partials {
-        if partial.exists() {
-            fs::remove_dir_all(partial)?;
-        }
-    }
+    let partials = prepare_outputs(&outs, opts)?;
     let temp = temp_path(out);
     if temp.exists() {
         fs::remove_dir_all(&temp)?;
@@ -215,24 +200,55 @@ pub fn extract_game(
 
     // The restored NCAs are only needed while extracting.
     let _ = fs::remove_dir_all(&temp);
+    finish_outputs(result, &partials, &outs)?;
+    Ok(outs)
+}
+
+/// Checks that the folders `outs` (the game's, then the DLC's) can be written, and returns the `.partial`
+/// folders to write them in first.
+pub(crate) fn prepare_outputs(outs: &[PathBuf], opts: &ExtractOptions) -> Result<Vec<PathBuf>> {
+    for (o, looks_right) in outs.iter().zip([looks_like_extraction as fn(&Path) -> bool, looks_like_dlc_extraction]) {
+        if o.exists() {
+            if !opts.overwrite {
+                return Err(Error::Unsupported(format!("{} already exists", o.display())));
+            }
+            if !looks_right(o) {
+                return Err(Error::Unsupported(format!(
+                    "{} already exists and doesn't look like an earlier extraction, so it won't be replaced",
+                    o.display()
+                )));
+            }
+        }
+    }
+    let partials: Vec<PathBuf> = outs.iter().map(|o| partial_path(o)).collect();
+    for partial in &partials {
+        if partial.exists() {
+            fs::remove_dir_all(partial)?;
+        }
+    }
+    Ok(partials)
+}
+
+/// Moves the `.partial` folders into place once `result` says everything was written, or removes them.
+pub(crate) fn finish_outputs(result: Result<()>, partials: &[PathBuf], outs: &[PathBuf]) -> Result<()> {
     if let Err(e) = result {
-        for partial in &partials {
+        for partial in partials {
             let _ = fs::remove_dir_all(partial);
         }
         return Err(e);
     }
-    for (partial, o) in partials.iter().zip(&outs) {
+    for (partial, o) in partials.iter().zip(outs) {
         if o.exists() {
             fs::remove_dir_all(o)?;
         }
         fs::rename(partial, o)?;
     }
-    Ok(outs)
+    Ok(())
 }
 
 /// Works out which NCA sections go where, checking up front for anything unsupported so
 /// nothing is written for a game that can't be extracted.
-fn plan_parts<'a>(keys: &Keys, titles: &[&'a Title], opts: &ExtractOptions) -> Result<Vec<Part<'a>>> {
+pub(crate) fn plan_parts<'a>(keys: &Keys, titles: &[&'a Title], opts: &ExtractOptions) -> Result<Vec<Part<'a>>> {
     let Some(base) = titles.iter().copied().find(|t| t.kind == TitleKind::Base) else {
         return Err(Error::Unsupported("no base game selected, so there's nothing to extract".into()));
     };
@@ -266,39 +282,55 @@ fn plan_parts<'a>(keys: &Keys, titles: &[&'a Title], opts: &ExtractOptions) -> R
     }
 
     if opts.include_dlc {
-        for dlc_update in titles.iter().filter(|t| t.kind == TitleKind::DlcUpdate) {
-            if !titles.iter().any(|t| t.kind == TitleKind::Dlc && Some(t.title_id) == dlc_update.data_id) {
-                return Err(Error::Unsupported(format!(
-                    "DLC update {:016X} is selected without the DLC it updates ({})",
-                    dlc_update.title_id,
-                    dlc_update.data_id.map_or("unknown".into(), |id| format!("{id:016X}"))
-                )));
-            }
-        }
+        check_dlc_updates(titles)?;
         for dlc in titles.iter().copied().filter(|t| t.kind == TitleKind::Dlc) {
-            let data = |t: &'a Title| t.contents.iter().find(|n| n.content_type == cnmt::CT_DATA);
-            let Some(base_data) = data(dlc) else {
-                return fmt_err(format!("DLC {:016X} has no data content", dlc.title_id));
-            };
-            let dlc_update =
-                titles.iter().copied().find(|t| t.kind == TitleKind::DlcUpdate && t.data_id == Some(dlc.title_id));
-            let up_data = match dlc_update {
-                Some(u) => Some((
-                    u,
-                    data(u)
-                        .ok_or_else(|| Error::Format(format!("DLC update {:016X} has no data content", u.title_id)))?,
-                )),
-                None => None,
-            };
             let first = parts.len();
-            let prefix = PathBuf::from(format!("{:016X}", dlc.title_id));
-            add_nca_parts(keys, &mut parts, Some((dlc, base_data)), up_data, &prefix)?;
+            add_dlc_parts(keys, &mut parts, titles, dlc, &PathBuf::from(format!("{:016X}", dlc.title_id)))?;
             for p in &mut parts[first..] {
                 p.dlc = true;
             }
         }
     }
     Ok(parts)
+}
+
+/// Fails if a DLC update is selected without the DLC it updates.
+pub(crate) fn check_dlc_updates(titles: &[&Title]) -> Result<()> {
+    for dlc_update in titles.iter().filter(|t| t.kind == TitleKind::DlcUpdate) {
+        if !titles.iter().any(|t| t.kind == TitleKind::Dlc && Some(t.title_id) == dlc_update.data_id) {
+            return Err(Error::Unsupported(format!(
+                "DLC update {:016X} is selected without the DLC it updates ({})",
+                dlc_update.title_id,
+                dlc_update.data_id.map_or("unknown".into(), |id| format!("{id:016X}"))
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Adds the parts of one DLC's data, with its DLC update (if one is among `titles`) applied, under `prefix`.
+/// Returns the DLC update that was applied.
+pub(crate) fn add_dlc_parts<'a>(
+    keys: &Keys,
+    parts: &mut Vec<Part<'a>>,
+    titles: &[&'a Title],
+    dlc: &'a Title,
+    prefix: &Path,
+) -> Result<Option<&'a Title>> {
+    let data = |t: &'a Title| t.contents.iter().find(|n| n.content_type == cnmt::CT_DATA);
+    let Some(base_data) = data(dlc) else {
+        return fmt_err(format!("DLC {:016X} has no data content", dlc.title_id));
+    };
+    let dlc_update = titles.iter().copied().find(|t| t.kind == TitleKind::DlcUpdate && t.data_id == Some(dlc.title_id));
+    let up_data = match dlc_update {
+        Some(u) => Some((
+            u,
+            data(u).ok_or_else(|| Error::Format(format!("DLC update {:016X} has no data content", u.title_id)))?,
+        )),
+        None => None,
+    };
+    add_nca_parts(keys, parts, Some((dlc, base_data)), up_data, prefix)?;
+    Ok(dlc_update)
 }
 
 /// A title's contents of one type, keyed by id_offset.
@@ -368,7 +400,7 @@ fn add_nca_parts<'a>(
 }
 
 /// Says which part a format error came from (e.g. "romfs (… + update …): …").
-fn in_part(e: Error, p: &Part) -> Error {
+pub(crate) fn in_part(e: Error, p: &Part) -> Error {
     let at = || format!("{} ({})", p.dest.display(), p.source.label());
     match e {
         Error::Format(m) => Error::Format(format!("{}: {m}", at())),
@@ -394,7 +426,7 @@ fn is_patch_section(header: &NcaHeader, i: usize) -> bool {
 
 /// Runs `f` on a part's data: the PFS0 or RomFS image, patched with the update if needed. Any NCZ it reads must
 /// already be restored in `cache`.
-fn with_part_data<T>(
+pub(crate) fn with_part_data<T>(
     keys: &Keys,
     cache: &NczCache,
     source: &Source,
@@ -450,7 +482,7 @@ fn check_section(header: &NcaHeader, i: usize, n: &NcaRef) -> Result<()> {
 }
 
 /// Lists the files in a section's data region.
-fn list(s: &mut dyn Storage, fs_type: u8) -> Result<Listing> {
+pub(crate) fn list(s: &mut dyn Storage, fs_type: u8) -> Result<Listing> {
     if fs_type == FS_ROMFS {
         return Ok(Listing::Romfs(romfs::read_tree(s)?));
     }
@@ -533,11 +565,11 @@ fn partial_path(out: &Path) -> PathBuf {
 }
 
 /// Where NCZ content is restored to while extracting: `<out>.cartwrite-tmp`.
-fn temp_path(out: &Path) -> PathBuf {
+pub(crate) fn temp_path(out: &Path) -> PathBuf {
     sibling_path(out, ".cartwrite-tmp")
 }
 
-fn sibling_path(out: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling_path(out: &Path, suffix: &str) -> PathBuf {
     let mut name = out.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     out.with_file_name(name)
@@ -545,19 +577,19 @@ fn sibling_path(out: &Path, suffix: &str) -> PathBuf {
 
 /// NCZ content restored to temporary NCA files, so it reads like any other NCA. An NCZ is restored once, however
 /// many parts read it: the cache is keyed by source file and offset.
-struct NczCache {
+pub(crate) struct NczCache {
     /// The folder the NCAs are restored into (created when the first one is).
     dir: PathBuf,
     files: HashMap<(PathBuf, u64), PathBuf>,
 }
 
 impl NczCache {
-    fn new(dir: PathBuf) -> Self {
+    pub(crate) fn new(dir: PathBuf) -> Self {
         Self { dir, files: HashMap::new() }
     }
 
     /// Restores those of `ncas` that are NCZ and not restored yet.
-    fn restore_all<'a>(
+    pub(crate) fn restore_all<'a>(
         &mut self,
         ncas: impl IntoIterator<Item = &'a NcaRef>,
         cancel: &AtomicBool,
@@ -638,7 +670,7 @@ fn looks_like_dlc_extraction(dir: &Path) -> bool {
     any
 }
 
-fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         Err(Error::Cancelled)
     } else {

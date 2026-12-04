@@ -16,7 +16,7 @@ use crate::ncz::MemNcz;
 use crate::ticket::Ticket;
 use crate::util::{hex, read_vec_at};
 
-pub const EXTENSIONS: [&str; 4] = ["nsp", "nsz", "xci", "xcz"];
+pub const EXTENSIONS: [&str; 5] = ["nsp", "nsz", "xci", "xcz", "nup"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TitleKind {
@@ -77,9 +77,16 @@ pub struct Title {
     /// content that isn't represented here).
     pub source_complete: bool,
     pub warnings: Vec<String>,
+    /// For a title read from a NUP: its package's index there. Such a title has no NCAs.
+    pub nup_package: Option<usize>,
 }
 
 impl Title {
+    /// True for a title read from a NUP, which holds decrypted files rather than NCAs.
+    pub fn from_nup(&self) -> bool {
+        self.nup_package.is_some()
+    }
+
     /// Highest key generation used by any of this title's NCAs.
     pub fn key_generation(&self) -> u8 {
         self.contents.iter().chain([&self.meta]).map(|n| n.key_generation).max().unwrap_or(0)
@@ -154,8 +161,11 @@ pub fn is_supported(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Parses one NSP/NSZ/XCI/XCZ.
+/// Parses one NSP/NSZ/XCI/XCZ or NUP.
 pub fn scan_file(path: &Path, keys: &Keys) -> Result<Vec<Title>> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nup")) {
+        return crate::nup::scan_nup(path);
+    }
     let (mut f, kind, entries) = container::open(path)?;
     let source = Arc::new(path.to_path_buf());
     let by_name: HashMap<String, &Entry> = entries.iter().map(|e| (e.name.to_ascii_lowercase(), e)).collect();
@@ -270,6 +280,7 @@ fn read_title(
         source_kind: kind,
         source_complete: true,
         warnings,
+        nup_package: None,
     };
     for n in &title.contents {
         if let Some(rid) = n.rights_id {

@@ -8,6 +8,7 @@ use std::time::Instant;
 use cartwrite_core::build::{BuildOptions, Progress};
 use cartwrite_core::container::ContainerKind;
 use cartwrite_core::extract::{dlc_path, ExtractOptions};
+use cartwrite_core::nup::NupOptions;
 use cartwrite_core::plan::{group, output_stem, Game};
 use cartwrite_core::regions::{self, Region, RegionDb};
 use cartwrite_core::rsv::format_rsv;
@@ -19,8 +20,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::theme::{self, ThemeChoice, ThemeStyle};
 use crate::worker::{
-    spawn_build, spawn_extract, spawn_nsps, spawn_regions, spawn_scan, spawn_titledb, BuildJob, BuildMsg, ExtractJob,
-    NspJob, RegionMsg, ScanMsg, TitleDbResult,
+    spawn_jobs, spawn_regions, spawn_scan, spawn_titledb, BuildMsg, RegionMsg, ScanMsg, Task, TitleDbResult, WorkItem,
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -50,6 +50,10 @@ struct Settings {
     extract_dlc: bool,
     /// Last folder separate NSPs were written to.
     nsp_dir: Option<PathBuf>,
+    /// What the button at the bottom makes, and what each game card makes unless it was changed there.
+    format: Format,
+    /// Compress the files in a NUP with zstd.
+    nup_compress: bool,
 }
 
 impl Default for Settings {
@@ -71,32 +75,89 @@ impl Default for Settings {
             extract_dir: None,
             extract_dlc: false,
             nsp_dir: None,
+            format: Format::Xci,
+            nup_compress: true,
         }
     }
 }
 
-/// What a running job does with a game.
-#[derive(Clone, Copy, PartialEq)]
-enum JobKind {
-    Build,
-    Extract,
-    Nsp,
+/// What is made from a game.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+enum Format {
+    #[default]
+    Xci,
+    Nup,
+    Nsps,
+    Folder,
 }
 
-impl JobKind {
+impl Format {
+    const ALL: [Format; 4] = [Self::Xci, Self::Nup, Self::Nsps, Self::Folder];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Xci => "XCI",
+            Self::Nup => "NUP",
+            Self::Nsps => "Separate NSPs",
+            Self::Folder => "Folder",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Xci => "Game, update and DLC in one cartridge image",
+            Self::Nup => "The game's decrypted files in one package, for emulators (experimental)",
+            Self::Nsps => "Base game, update and each DLC as files of their own, no tickets needed",
+            Self::Folder => "The game's files with its update applied: exefs, romfs, control",
+        }
+    }
+
+    /// The dropdown's options.
+    fn options() -> Vec<(Format, &'static str, &'static str)> {
+        Self::ALL.iter().map(|&f| (f, f.label(), f.description())).collect()
+    }
+
+    /// NUPs and folders hold the game's own files, which an update or DLC alone doesn't have.
+    fn needs_base(self) -> bool {
+        matches!(self, Self::Nup | Self::Folder)
+    }
+
+    /// Text of the button on a game card. Separate NSPs and folders ask where to write first.
+    fn card_button(self) -> &'static str {
+        match self {
+            Self::Xci | Self::Nup => "Build",
+            Self::Nsps => "Save…",
+            Self::Folder => "Extract…",
+        }
+    }
+
+    /// Text of the button at the bottom for `n` games.
+    fn batch_button(self, n: usize) -> String {
+        let s = if n == 1 { "" } else { "s" };
+        match (self, n) {
+            (Self::Xci | Self::Nup, 0) => "Build".into(),
+            (Self::Xci, n) => format!("Build {n} XCI{s}"),
+            (Self::Nup, n) => format!("Build {n} NUP{s}"),
+            (Self::Nsps, 0) => "Save NSPs".into(),
+            (Self::Nsps, n) => format!("Save NSPs of {n} game{s}"),
+            (Self::Folder, 0) => "Extract".into(),
+            (Self::Folder, n) => format!("Extract {n} game{s}"),
+        }
+    }
+
     fn doing(self) -> &'static str {
         match self {
-            Self::Build => "Building",
-            Self::Extract => "Extracting",
-            Self::Nsp => "Writing NSPs",
+            Self::Xci | Self::Nup => "Building",
+            Self::Folder => "Extracting",
+            Self::Nsps => "Writing NSPs",
         }
     }
 
     fn done(self) -> &'static str {
         match self {
-            Self::Build => "Built",
-            Self::Extract => "Extracted",
-            Self::Nsp => "Saved NSPs",
+            Self::Xci | Self::Nup => "Built",
+            Self::Folder => "Extracted",
+            Self::Nsps => "Saved NSPs",
         }
     }
 }
@@ -105,8 +166,8 @@ impl JobKind {
 enum Status {
     Ready,
     Queued,
-    Building { kind: JobKind, done: u64, total: u64 },
-    Done(JobKind, Vec<PathBuf>),
+    Building { kind: Format, done: u64, total: u64 },
+    Done(Format, Vec<PathBuf>),
     Failed(String),
 }
 
@@ -117,9 +178,72 @@ struct GameView {
     excluded: HashSet<u64>,
     status: Status,
     icon: Option<egui::load::Bytes>,
+    /// What this card makes, when changed from the default at the bottom.
+    format: Option<Format>,
 }
 
 impl GameView {
+    /// What this card makes: its own choice, else the default at the bottom, except that a game in a NUP that the
+    /// default can't be made from is extracted to a folder.
+    fn card_format(&self, default: Format) -> Format {
+        match self.format {
+            Some(f) => f,
+            None if !self.can_make(default) && self.chosen().iter().all(|t| t.from_nup()) => Format::Folder,
+            None => default,
+        }
+    }
+
+    /// True if `f` can be made from the selected titles.
+    fn can_make(&self, f: Format) -> bool {
+        self.cannot_make(f).is_none()
+    }
+
+    /// Why `f` can't be made from the selected titles, if it can't.
+    fn cannot_make(&self, f: Format) -> Option<&'static str> {
+        let chosen = self.chosen();
+        if chosen.is_empty() {
+            return Some("Nothing is selected under Contents");
+        }
+        let from_nup = chosen.iter().any(|t| t.from_nup());
+        match f {
+            Format::Xci | Format::Nsps if from_nup => {
+                Some("A NUP holds the game's decrypted files, not the NCAs an XCI or NSP is made of")
+            }
+            Format::Folder
+                if from_nup
+                    && !chosen
+                        .iter()
+                        .filter(|t| matches!(t.kind, TitleKind::Base | TitleKind::Update))
+                        .all(|t| t.from_nup()) =>
+            {
+                Some(
+                    "A game in a NUP can't be extracted together with NSPs or XCIs. Build a NUP with all of them first",
+                )
+            }
+            Format::Folder if from_nup => {
+                (!chosen.iter().any(|t| matches!(t.kind, TitleKind::Base | TitleKind::Update)))
+                    .then_some("Needs the base game")
+            }
+            _ if f.needs_base() && !self.has_base() => Some("Needs the base game"),
+            _ => None,
+        }
+    }
+
+    /// Rough number of bytes making `f` writes, for the progress bar until the real number is known.
+    fn estimate(&self, f: Format, deltas: bool, with_dlc: bool) -> u64 {
+        let size = |t: &&Title| t.size(deltas);
+        match f {
+            Format::Folder => self.extract_titles(with_dlc).iter().map(size).sum(),
+            // The base game is in a NUP twice: as it is, and with the update applied (shared files once).
+            Format::Nup => {
+                let base: u64 = self.chosen().iter().filter(|t| t.kind == TitleKind::Base).map(size).sum();
+                let has_update = self.chosen().iter().any(|t| t.kind == TitleKind::Update);
+                self.chosen().iter().map(size).sum::<u64>() + if has_update { base } else { 0 }
+            }
+            Format::Xci | Format::Nsps => self.chosen().iter().map(size).sum(),
+        }
+    }
+
     fn chosen(&self) -> Vec<&Title> {
         self.game.titles.iter().filter(|t| !self.excluded.contains(&t.title_id)).collect()
     }
@@ -152,16 +276,24 @@ impl GameView {
 }
 
 struct Job {
-    kind: JobKind,
+    kind: Format,
     rx: Receiver<BuildMsg>,
     cancel: Arc<AtomicBool>,
     started: Instant,
     current: Option<u64>,
+    /// Bytes of the games that are finished.
     bytes_before: u64,
-    bytes_total: u64,
-    /// When the first byte count of an extraction arrived. Listing and decompressing come
-    /// first, so speed and time left are measured from here rather than from `started`.
+    /// Bytes of each game still to do: an estimate until the game reports its real total.
+    remaining: HashMap<u64, u64>,
+    /// When the first byte count arrived. Reading the input (and decompressing NSZ for a NUP or
+    /// folder) comes first, so speed and time left are measured from here rather than from `started`.
     bytes_started: Option<Instant>,
+}
+
+impl Job {
+    fn bytes_total(&self) -> u64 {
+        self.bytes_before + self.remaining.values().sum::<u64>()
+    }
 }
 
 /// The "Save as NSPs" dialog.
@@ -489,13 +621,21 @@ impl App {
                             prev.status
                         },
                         icon,
+                        format: prev.format,
                     },
                     None => {
                         // DLC for another release than the game in the same file: building them on
                         // their own is rarely wanted, so don't include them in "build all" by default.
                         let mismatched = !game.notes.is_empty()
                             && !game.titles.iter().any(|t| matches!(t.kind, TitleKind::Base | TitleKind::Update));
-                        GameView { game, selected: !mismatched, excluded: HashSet::new(), status: Status::Ready, icon }
+                        GameView {
+                            game,
+                            selected: !mismatched,
+                            excluded: HashSet::new(),
+                            status: Status::Ready,
+                            icon,
+                            format: None,
+                        }
                     }
                 }
             })
@@ -570,22 +710,16 @@ impl App {
                 }
                 BuildMsg::Progress(id, Progress::Bytes { done, total }) => {
                     if let Some(job) = &mut self.job {
-                        // An extraction has exactly one game, and its real size is only known now.
-                        if kind == JobKind::Extract {
-                            job.bytes_total = total;
-                            job.bytes_started.get_or_insert_with(Instant::now);
-                        }
+                        // The real size replaces the estimate.
+                        job.remaining.insert(id, total);
+                        job.bytes_started.get_or_insert_with(Instant::now);
                     }
                     self.set_status(id, Status::Building { kind, done, total })
                 }
                 BuildMsg::Progress(_, Progress::Log(msg)) => self.log(msg, false),
                 BuildMsg::Finished(id, r) => {
                     if let Some(job) = &mut self.job {
-                        if let Some(g) = self.games.iter().find(|g| g.game.application_id == id) {
-                            if let Status::Building { total, .. } = g.status {
-                                job.bytes_before += total;
-                            }
-                        }
+                        job.bytes_before += job.remaining.remove(&id).unwrap_or(0);
                     }
                     match r {
                         Ok(paths) => {
@@ -636,58 +770,80 @@ impl App {
         g.chosen().first().and_then(|t| t.source.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
     }
 
-    fn start_build(&mut self, ctx: &egui::Context, only: Option<u64>) {
+    /// Games the button at the bottom works on: the selected ones that the chosen format can be made from.
+    fn batch_ids(&self) -> Vec<u64> {
+        let f = self.settings.format;
+        self.games.iter().filter(|g| g.selected && g.can_make(f)).map(|g| g.game.application_id).collect()
+    }
+
+    /// Makes `format` from each of the games `targets`, one after another. A target's folder, when given, replaces
+    /// the output folder. `with_dlc` is for extracting.
+    fn start(&mut self, ctx: &egui::Context, format: Format, targets: Vec<(u64, Option<PathBuf>)>, with_dlc: bool) {
         let Some(keys) = self.keys.clone() else { return };
-        let mut jobs = Vec::new();
-        for g in &self.games {
-            let wanted = match only {
-                Some(id) => g.game.application_id == id,
-                None => g.selected,
-            };
-            if !wanted || g.chosen().is_empty() {
-                continue;
-            }
-            let output = self.output_dir_for(g).join(format!("{}.xci", g.file_stem()));
-            let delete_after = if self.settings.delete_source_xci { self.deletable_sources(g) } else { Vec::new() };
-            jobs.push(BuildJob {
-                application_id: g.game.application_id,
-                titles: g.chosen().into_iter().cloned().collect(),
-                output,
-                delete_after,
-            });
-        }
-        if jobs.is_empty() {
+        if self.busy() {
             return;
         }
-        let ids: HashSet<u64> = jobs.iter().map(|j| j.application_id).collect();
-        let bytes_total = self
-            .games
-            .iter()
-            .filter(|g| ids.contains(&g.game.application_id))
-            .map(|g| g.chosen().iter().map(|t| t.size(self.settings.include_deltas)).sum::<u64>())
-            .sum();
+        let deltas = self.settings.include_deltas;
+        let mut items = Vec::new();
+        let mut remaining = HashMap::new();
+        for (id, dir) in targets {
+            let Some(g) = self.games.iter().find(|g| g.game.application_id == id) else { continue };
+            if !g.can_make(format) {
+                continue;
+            }
+            let dir = dir.unwrap_or_else(|| self.output_dir_for(g));
+            let with_dlc = with_dlc && g.has_dlc();
+            let task = match format {
+                Format::Xci => Task::Xci {
+                    output: dir.join(format!("{}.xci", g.file_stem())),
+                    delete_after: if self.settings.delete_source_xci { self.deletable_sources(g) } else { Vec::new() },
+                },
+                Format::Nup => Task::Nup { output: dir.join(format!("{}.nup", g.file_stem())) },
+                Format::Nsps => Task::Nsps { dir, name: g.game.name.clone() },
+                Format::Folder => Task::Extract {
+                    output: dir.join(g.extract_stem(with_dlc)),
+                    // Only an earlier extraction is ever replaced; anything else in the way is an error.
+                    opts: ExtractOptions { include_dlc: with_dlc, overwrite: true },
+                },
+            };
+            remaining.insert(id, g.estimate(format, deltas, with_dlc));
+            items.push(WorkItem { application_id: id, titles: g.chosen().into_iter().cloned().collect(), task });
+        }
+        if items.is_empty() {
+            return;
+        }
         for g in &mut self.games {
-            if ids.contains(&g.game.application_id) {
+            if remaining.contains_key(&g.game.application_id) {
                 g.status = Status::Queued;
             }
         }
         let opts = BuildOptions {
             patch_rsv: self.settings.patch_rsv,
-            include_deltas: self.settings.include_deltas,
+            include_deltas: deltas,
             split_fat32: self.settings.split_fat32,
         };
+        let nup_opts = NupOptions { compress: self.settings.nup_compress, ..Default::default() };
         let cancel = Arc::new(AtomicBool::new(false));
-        let rx = spawn_build(ctx.clone(), keys, jobs, opts, cancel.clone());
+        let rx = spawn_jobs(ctx.clone(), keys, items, opts, nup_opts, cancel.clone());
         self.job = Some(Job {
-            kind: JobKind::Build,
+            kind: format,
             rx,
             cancel,
             started: Instant::now(),
             current: None,
             bytes_before: 0,
-            bytes_total,
+            remaining,
             bytes_started: None,
         });
+    }
+
+    /// What a game card's button does: build straight away, or ask where to write first.
+    fn run_card(&mut self, ctx: &egui::Context, id: u64, format: Format) {
+        match format {
+            Format::Xci | Format::Nup => self.start(ctx, format, vec![(id, None)], false),
+            Format::Nsps => self.open_nsp_dialog(id),
+            Format::Folder => self.open_extract_dialog(id),
+        }
     }
 
     /// Opens the extract dialog for a game, starting from the last choices.
@@ -698,65 +854,11 @@ impl App {
         self.extract_dialog = Some(ExtractDialog { application_id: id, dir, with_dlc });
     }
 
-    /// Extracts one game to the folder `output`.
-    fn start_extract(&mut self, ctx: &egui::Context, id: u64, output: PathBuf, opts: ExtractOptions) {
-        let Some(keys) = self.keys.clone() else { return };
-        let Some(g) = self.games.iter_mut().find(|g| g.game.application_id == id) else { return };
-        let titles: Vec<Title> = g.chosen().into_iter().cloned().collect();
-        if titles.is_empty() {
-            return;
-        }
-        g.status = Status::Queued;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let job = ExtractJob { application_id: id, titles, output, opts };
-        let rx = spawn_extract(ctx.clone(), keys, job, cancel.clone());
-        self.job = Some(Job {
-            kind: JobKind::Extract,
-            rx,
-            cancel,
-            started: Instant::now(),
-            current: None,
-            bytes_before: 0,
-            bytes_total: 0,
-            bytes_started: None,
-        });
-    }
-
     /// Opens the "Save as NSPs" dialog for a game.
     fn open_nsp_dialog(&mut self, id: u64) {
         let Some(g) = self.games.iter().find(|g| g.game.application_id == id) else { return };
         let dir = self.settings.nsp_dir.clone().unwrap_or_else(|| self.output_dir_for(g));
         self.nsp_dialog = Some(NspDialog { application_id: id, dir });
-    }
-
-    /// Writes each selected title of a game to its own NSP in `dir`.
-    fn start_nsps(&mut self, ctx: &egui::Context, id: u64, dir: PathBuf) {
-        let Some(keys) = self.keys.clone() else { return };
-        let opts = BuildOptions {
-            patch_rsv: self.settings.patch_rsv,
-            include_deltas: self.settings.include_deltas,
-            split_fat32: false,
-        };
-        let Some(g) = self.games.iter_mut().find(|g| g.game.application_id == id) else { return };
-        let titles: Vec<Title> = g.chosen().into_iter().cloned().collect();
-        if titles.is_empty() {
-            return;
-        }
-        let bytes_total = titles.iter().map(|t| t.size(opts.include_deltas)).sum();
-        g.status = Status::Queued;
-        let job = NspJob { application_id: id, name: g.game.name.clone(), titles, dir };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let rx = spawn_nsps(ctx.clone(), keys, job, opts, cancel.clone());
-        self.job = Some(Job {
-            kind: JobKind::Nsp,
-            rx,
-            cancel,
-            started: Instant::now(),
-            current: None,
-            bytes_before: 0,
-            bytes_total,
-            bytes_started: None,
-        });
     }
 
     /// Source XCIs that are safe to delete after rebuilding `g`: every title they hold must
@@ -885,9 +987,9 @@ impl App {
                 Some(Status::Building { done, .. }) => *done,
                 _ => 0,
             };
-            // An extraction only knows its size once it starts writing.
-            let preparing = job.kind == JobKind::Extract && job.bytes_total == 0;
-            let total = job.bytes_total.max(1);
+            // Nothing is written until the input has been read (and NSZ decompressed, for a NUP or a folder).
+            let preparing = job.bytes_started.is_none();
+            let total = job.bytes_total().max(1);
             let done = (job.bytes_before + cur_done).min(total);
             let since = job.bytes_started.unwrap_or(job.started);
             let secs = since.elapsed().as_secs_f64().max(0.001);
@@ -923,6 +1025,7 @@ impl App {
             ui.add_space(10.0);
         }
 
+        let format = self.settings.format;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Output").color(p.text_dim));
             let label = match &self.settings.output_dir {
@@ -931,7 +1034,7 @@ impl App {
             };
             let hover = match &self.settings.output_dir {
                 Some(d) => d.display().to_string(),
-                None => "Each XCI is written next to its source files. Click to pick a folder.".into(),
+                None => "Files are written next to their source files. Click to pick a folder.".into(),
             };
             if theme::secondary_button(ui, true, format!("{label}  ⏷")).on_hover_text(hover).clicked() {
                 if let Some(d) = rfd::FileDialog::new().pick_folder() {
@@ -942,25 +1045,55 @@ impl App {
                 self.settings.output_dir = None;
             }
             ui.add_space(14.0);
-            theme::toggle(
-                ui,
-                &mut self.settings.patch_rsv,
-                "Lower required firmware",
-                "Patch RequiredSystemVersion down to the first firmware that can decrypt the game,\nso consoles on older firmware aren't asked to update.",
-            );
-            ui.add_space(6.0);
-            theme::toggle(ui, &mut self.settings.split_fat32, "Split for FAT32", "Split files larger than 4 GB into .xc0, .xc1, … parts");
+            // The options that apply to what the bottom button makes.
+            if matches!(format, Format::Xci | Format::Nsps) {
+                theme::toggle(
+                    ui,
+                    &mut self.settings.patch_rsv,
+                    "Lower required firmware",
+                    "Patch RequiredSystemVersion down to the first firmware that can decrypt the game,\nso consoles on older firmware aren't asked to update.",
+                );
+            }
+            if format == Format::Xci {
+                ui.add_space(6.0);
+                theme::toggle(ui, &mut self.settings.split_fat32, "Split for FAT32", "Split files larger than 4 GB into .xc0, .xc1, … parts");
+            }
+            if format == Format::Nup {
+                theme::toggle(
+                    ui,
+                    &mut self.settings.nup_compress,
+                    "Compress",
+                    "Compress each file with zstd. Off, files are stored as they are: the NUP is bigger,\nbut a program can read any part of a file without unpacking it first.",
+                );
+            }
+            if format == Format::Folder {
+                theme::toggle(
+                    ui,
+                    &mut self.settings.extract_dlc,
+                    "Include DLC",
+                    "Also extract each DLC's data, into a \"<name> DLC\" folder next to the game's.",
+                );
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let n = self.games.iter().filter(|g| g.selected && !g.chosen().is_empty()).count();
-                let can = self.keys.is_some() && !self.busy() && n > 0;
-                let text = match n {
-                    0 => "Build".to_string(),
-                    1 => "Build 1 XCI".to_string(),
-                    n => format!("Build {n} XCIs"),
+                let ids = self.batch_ids();
+                let can = self.keys.is_some() && !self.busy() && !ids.is_empty();
+                let tip = match format {
+                    Format::Nsps | Format::Folder => "Writes to the output folder, for every selected game",
+                    Format::Xci | Format::Nup => "Builds every selected game",
                 };
-                if theme::primary_button(ui, can, &format!("   {text}   ")).clicked() {
-                    self.start_build(ui.ctx(), None);
+                let text = format.batch_button(ids.len());
+                if theme::primary_button(ui, can, &format!("   {text}   ")).on_hover_text(tip).clicked() {
+                    let dlc = self.settings.extract_dlc;
+                    self.start(ui.ctx(), format, ids.into_iter().map(|id| (id, None)).collect(), dlc);
+                }
+                let before = self.settings.format;
+                theme::dropdown(ui, !self.busy(), &mut self.settings.format, &Format::options(), "What to make");
+                if self.settings.format != before {
+                    // A new default for every card: drop the per-card choices.
+                    for g in &mut self.games {
+                        g.format = None;
+                    }
                 }
                 let errors = self.log.iter().filter(|l| l.2).count();
                 let icon = if errors > 0 { format!("☰ {errors}") } else { "☰".into() };
@@ -1113,9 +1246,8 @@ impl App {
         let deltas = self.settings.include_deltas;
         let titledb = self.active_titledb();
         let region_db = self.active_regions();
-        let mut build_one = None;
-        let mut extract_one = None;
-        let mut nsp_one = None;
+        let default_format = self.settings.format;
+        let mut run_one = None;
         let mut remove = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (i, g) in self.games.iter_mut().enumerate() {
@@ -1125,11 +1257,18 @@ impl App {
                         g.chosen().first().and_then(|t| t.source.parent().map(Path::to_path_buf)).unwrap_or_default()
                     }
                 };
-                match game_card(ui, g, job_running, &dir, deltas, titledb.as_deref(), region_db.as_deref()) {
+                match game_card(
+                    ui,
+                    g,
+                    job_running,
+                    &dir,
+                    deltas,
+                    default_format,
+                    titledb.as_deref(),
+                    region_db.as_deref(),
+                ) {
                     CardAction::None => {}
-                    CardAction::Build => build_one = Some(g.game.application_id),
-                    CardAction::Extract => extract_one = Some(g.game.application_id),
-                    CardAction::Nsp => nsp_one = Some(g.game.application_id),
+                    CardAction::Run(f) => run_one = Some((g.game.application_id, f)),
                     CardAction::Remove => remove = Some(i),
                 }
                 ui.add_space(10.0);
@@ -1139,14 +1278,8 @@ impl App {
                 ui.label(RichText::new(format!("✖ {name}: {e}")).color(p.err));
             }
         });
-        if let Some(id) = build_one {
-            self.start_build(ui.ctx(), Some(id));
-        }
-        if let Some(id) = extract_one {
-            self.open_extract_dialog(id);
-        }
-        if let Some(id) = nsp_one {
-            self.open_nsp_dialog(id);
+        if let Some((id, f)) = run_one {
+            self.run_card(ui.ctx(), id, f);
         }
         if let Some(i) = remove {
             let g = self.games.remove(i);
@@ -1497,7 +1630,7 @@ impl App {
         });
         if start {
             self.settings.nsp_dir = Some(dlg.dir.clone());
-            self.start_nsps(ctx, dlg.application_id, dlg.dir);
+            self.start(ctx, Format::Nsps, vec![(dlg.application_id, Some(dlg.dir))], false);
         } else if !(close || modal.should_close()) {
             self.nsp_dialog = Some(dlg);
         }
@@ -1608,14 +1741,11 @@ impl App {
             });
         });
         if start {
-            let output = dlg.dir.join(g.extract_stem(dlg.with_dlc));
-            let exists = output.exists() || (dlg.with_dlc && dlc_path(&output).exists());
-            let opts = ExtractOptions { include_dlc: dlg.with_dlc, overwrite: exists };
             self.settings.extract_dir = Some(dlg.dir.clone());
             if has_dlc {
                 self.settings.extract_dlc = dlg.with_dlc;
             }
-            self.start_extract(ctx, dlg.application_id, output, opts);
+            self.start(ctx, Format::Folder, vec![(dlg.application_id, Some(dlg.dir))], dlg.with_dlc);
         } else if !(close || modal.should_close()) {
             self.extract_dialog = Some(dlg);
         }
@@ -1683,9 +1813,8 @@ fn short_path(p: &Path, max: usize) -> String {
 
 enum CardAction {
     None,
-    Build,
-    Extract,
-    Nsp,
+    /// Make this format from the game.
+    Run(Format),
     Remove,
 }
 
@@ -1697,24 +1826,34 @@ fn kind_color(p: &theme::Palette, kind: TitleKind) -> Color32 {
     }
 }
 
-/// The "Extract…" button on a game card. Returns true when clicked.
-fn extract_button(ui: &mut egui::Ui, busy: bool, has_base: bool) -> bool {
-    let tip = if has_base { "Extract the game, with its update applied, to a folder" } else { "Needs the base game" };
-    theme::secondary_button(ui, !busy && has_base, "Extract…").on_hover_text(tip).on_disabled_hover_text(tip).clicked()
+/// The format dropdown and its button on a game card. Returns the format to make when the button is clicked.
+fn card_controls(
+    ui: &mut egui::Ui,
+    g: &mut GameView,
+    busy: bool,
+    default_format: Format,
+    retry: bool,
+) -> Option<Format> {
+    let mut format = g.card_format(default_format);
+    let can = !busy && g.can_make(format);
+    let text = if retry { "Retry" } else { format.card_button() };
+    let tip = g.cannot_make(format).unwrap_or(format.description());
+    let clicked = theme::secondary_button(ui, can, text).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
+    let shown = format;
+    if theme::dropdown(ui, !busy, &mut format, &Format::options(), "What to make from this game") && format != shown {
+        g.format = Some(format);
+    }
+    clicked.then_some(format)
 }
 
-/// The "NSPs…" button on a game card. Returns true when clicked.
-fn nsp_button(ui: &mut egui::Ui, busy: bool, any: bool) -> bool {
-    let tip = "Write the base game, update and each DLC to separate NSP files";
-    theme::secondary_button(ui, !busy && any, "NSPs…").on_hover_text(tip).on_disabled_hover_text(tip).clicked()
-}
-
+#[allow(clippy::too_many_arguments)]
 fn game_card(
     ui: &mut egui::Ui,
     g: &mut GameView,
     busy: bool,
     out_dir: &Path,
     deltas: bool,
+    default_format: Format,
     titledb: Option<&TitleDb>,
     region_db: Option<&RegionDb>,
 ) -> CardAction {
@@ -1735,7 +1874,7 @@ fn game_card(
     let resp = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            check_circle(ui, &mut g.selected, !busy, 22.0).on_hover_text("Include when building all selected games");
+            check_circle(ui, &mut g.selected, !busy, 22.0).on_hover_text("Include when using the button at the bottom");
             ui.add_space(2.0);
             let size = egui::vec2(84.0, 84.0);
             let alpha = 0.45 + 0.55 * selected_t;
@@ -1821,9 +1960,7 @@ fn game_card(
                 if theme::icon_button(ui, !busy, "✕", "Remove from list").clicked() {
                     action = CardAction::Remove;
                 }
-                let can_build = !busy && !g.chosen().is_empty();
-                let has_base = g.has_base();
-                match &g.status {
+                match g.status.clone() {
                     Status::Done(kind, paths) => {
                         if let Some(path) = paths.first() {
                             if theme::secondary_button(ui, true, "Show in folder")
@@ -1833,42 +1970,27 @@ fn game_card(
                                 reveal(path);
                             }
                         }
-                        if extract_button(ui, busy, has_base) {
-                            action = CardAction::Extract;
-                        }
-                        if nsp_button(ui, busy, can_build) {
-                            action = CardAction::Nsp;
+                        if let Some(f) = card_controls(ui, g, busy, default_format, false) {
+                            action = CardAction::Run(f);
                         }
                         status_pill(ui, p.ok, kind.done());
                     }
                     Status::Building { kind, done, total } => {
-                        let pct = *done as f32 / (*total).max(1) as f32 * 100.0;
+                        let pct = done as f32 / total.max(1) as f32 * 100.0;
                         status_pill(ui, p.accent, &format!("{} {pct:.0}%", kind.doing()));
                     }
                     Status::Queued => {
                         status_pill(ui, p.text_dim, "Queued");
                     }
                     Status::Failed(e) => {
-                        if theme::secondary_button(ui, can_build, "Retry").clicked() {
-                            action = CardAction::Build;
-                        }
-                        if extract_button(ui, busy, has_base) {
-                            action = CardAction::Extract;
-                        }
-                        if nsp_button(ui, busy, can_build) {
-                            action = CardAction::Nsp;
+                        if let Some(f) = card_controls(ui, g, busy, default_format, true) {
+                            action = CardAction::Run(f);
                         }
                         status_pill(ui, p.err, "Failed").on_hover_text(e);
                     }
                     Status::Ready => {
-                        if theme::secondary_button(ui, can_build, "Build").clicked() {
-                            action = CardAction::Build;
-                        }
-                        if extract_button(ui, busy, has_base) {
-                            action = CardAction::Extract;
-                        }
-                        if nsp_button(ui, busy, can_build) {
-                            action = CardAction::Nsp;
+                        if let Some(f) = card_controls(ui, g, busy, default_format, false) {
+                            action = CardAction::Run(f);
                         }
                     }
                 }
@@ -1908,16 +2030,21 @@ fn game_card(
                 state.toggle(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let out = out_dir.join(format!("{}.xci", g.file_stem()));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("→  {}", out.file_name().unwrap_or_default().to_string_lossy()))
-                            .size(12.5)
-                            .color(p.text_dim),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(out.display().to_string());
+                // What the card's button makes, and where.
+                let (name, hover) = match g.card_format(default_format) {
+                    Format::Xci | Format::Nup => {
+                        let ext = if g.card_format(default_format) == Format::Nup { "nup" } else { "xci" };
+                        let out = out_dir.join(format!("{}.{ext}", g.file_stem()));
+                        (out.file_name().unwrap_or_default().to_string_lossy().into_owned(), out.display().to_string())
+                    }
+                    Format::Nsps => {
+                        let n = g.chosen().len();
+                        (format!("{n} NSP file{}", if n == 1 { "" } else { "s" }), "You choose the folder".into())
+                    }
+                    Format::Folder => (format!("{}/", g.extract_stem(false)), "You choose the folder".into()),
+                };
+                ui.add(egui::Label::new(RichText::new(format!("→  {name}")).size(12.5).color(p.text_dim)).truncate())
+                    .on_hover_text(hover);
             });
         });
         state.show_body_unindented(ui, |ui| {
@@ -2156,16 +2283,14 @@ impl eframe::App for App {
             debug_screenshot(ctx, path);
         }
         if self.debug.auto_build && ctx.cumulative_frame_nr() == 40 && !self.busy() {
-            self.start_build(ctx, None);
+            let ids = self.games.iter().filter(|g| g.selected).map(|g| (g.game.application_id, None)).collect();
+            self.start(ctx, Format::Xci, ids, false);
         }
         if self.debug.extract && !self.games.is_empty() && self.scan_rx.is_none() {
             self.debug.extract = false;
             let id = self.games[0].game.application_id;
             match self.debug.extract_to.take() {
-                Some(dir) => {
-                    let output = dir.join(self.games[0].extract_stem(false));
-                    self.start_extract(ctx, id, output, ExtractOptions::default());
-                }
+                Some(dir) => self.start(ctx, Format::Folder, vec![(id, Some(dir))], false),
                 None => self.open_extract_dialog(id),
             }
         }

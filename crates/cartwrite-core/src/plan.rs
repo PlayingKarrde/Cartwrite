@@ -106,8 +106,11 @@ pub fn group(titles: Vec<Title>) -> Vec<Game> {
     let mut games = by_app
         .into_iter()
         .map(|(application_id, mut list)| {
-            // Newest first so the first occurrence of each title ID wins.
-            list.sort_by(|a, b| (a.kind, a.title_id, b.version).cmp(&(b.kind, b.title_id, a.version)));
+            // Newest first so the first occurrence of each title ID wins. Of two copies of the same version, the one
+            // in an NSP or XCI wins over one in a NUP, which has no NCAs to make an XCI or NSP from.
+            list.sort_by(|a, b| {
+                (a.kind, a.title_id, b.version, a.from_nup()).cmp(&(b.kind, b.title_id, a.version, b.from_nup()))
+            });
             let mut titles: Vec<Title> = Vec::new();
             let mut superseded = Vec::new();
             for t in list {
@@ -239,6 +242,7 @@ pub(crate) mod tests {
             source_kind: ContainerKind::Nsp,
             source_complete: true,
             warnings: Vec::new(),
+            nup_package: None,
         }
     }
 
@@ -259,6 +263,23 @@ pub(crate) mod tests {
         assert_eq!(kept, vec![(TitleKind::Base, 0), (TitleKind::Update, 131072), (TitleKind::Dlc, 0)]);
         assert_eq!(g.superseded.len(), 2);
         assert_eq!(g.display_version.as_deref(), Some("1.2.0"));
+    }
+
+    #[test]
+    fn an_nsp_wins_over_the_same_version_in_a_nup() {
+        let mut in_nup = title(TitleKind::Base, BASE, 0, Some("1.0.0"));
+        in_nup.nup_package = Some(0);
+        let mut newer_in_nup = title(TitleKind::Update, BASE | 0x800, 131072, Some("1.2.0"));
+        newer_in_nup.nup_package = Some(1);
+        let games = group(vec![
+            in_nup,
+            newer_in_nup,
+            title(TitleKind::Base, BASE, 0, Some("1.0.0")),
+            title(TitleKind::Update, BASE | 0x800, 65536, Some("1.1.0")),
+        ]);
+        let kept: Vec<(TitleKind, u32, bool)> =
+            games[0].titles.iter().map(|t| (t.kind, t.version, t.from_nup())).collect();
+        assert_eq!(kept, [(TitleKind::Base, 0, false), (TitleKind::Update, 131072, true)]);
     }
 
     #[test]

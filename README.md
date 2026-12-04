@@ -11,7 +11,7 @@ it.
 
 ## Features
 
-- Reads NSP, NSZ, XCI and XCZ files, including XCIs that Cartwrite or NSC_Builder made earlier.
+- Reads NSP, NSZ, XCI, XCZ and NUP files, including XCIs that Cartwrite or NSC_Builder made earlier.
 - Groups everything by game automatically and keeps only the newest update and the newest
   version of each DLC. Older and duplicate copies are listed but left out.
 - Shows each game's name, icon, publisher and version before you build, so you can check what
@@ -21,6 +21,8 @@ it.
 - Can lower the required system version so the game doesn't ask for a system update it doesn't
   need (see [Options](#options)).
 - Can split output into 4 GB parts for FAT32 SD cards.
+- Can also pack a game, its update and its DLC into a NUP file for emulators, read NUPs back,
+  extract them and add DLC to them (experimental, see [Build a NUP](#build-a-nup)).
 - Can also extract a game to a folder with its update applied (exefs, romfs and control), and
   optionally each DLC's data to a folder next to it, for example to look inside a game you own
   or to mod it.
@@ -74,6 +76,20 @@ are loaded and shows the newest master key they contain.
    to build every selected game. Use the round check on each card to choose which games that
    button builds.
 
+### Choose what to make
+
+Each game card and the bottom bar have a dropdown that picks what to make: **XCI**, **NUP**,
+**Separate NSPs** or **Folder**. The button next to it changes to match.
+
+- The dropdown at the bottom sets what the red button makes for every selected game, for
+  example **Build 3 NUPs** or **Extract 2 games**. It also sets the default for every card.
+  The options next to the output folder change with it (for example **Compress** for NUP and
+  **Include DLC** for Folder).
+- A card's own dropdown changes only that card. Choosing a new format at the bottom resets the
+  cards to it.
+- From a card, **Separate NSPs** and **Folder** first ask where to write. From the bottom button
+  they go to the output folder.
+
 The XCI is written next to the source files unless you choose an output folder at the bottom
 of the window.
 
@@ -95,7 +111,7 @@ required firmware and source file. Untick a row to leave it out of the build.
 
 ### Extract a game to a folder
 
-1. Click **Extract…** on the game card.
+1. Choose **Folder** in the game card's dropdown and click **Extract…**.
 2. Choose **Game only** or **Game + DLC**. The choice is only offered when the game has DLC.
 3. Pick the destination and click **Extract**.
 
@@ -117,6 +133,8 @@ Tools that read an extracted game usually want `<name>`, the folder that holds `
 - The update's RomFS patch is applied to the base game, so `romfs/` is the game as the console
   sees it.
 - A base game is required. Without one, the **Extract…** button is greyed out.
+  From the bottom button, every selected game is extracted to the output folder, with DLC when
+  **Include DLC** is on.
 - NSZ and XCZ input is decompressed to a temporary folder first, so you need some extra disk
   space while it runs. The temporary folder is removed afterwards.
 - A cancelled or failed extraction leaves nothing behind. Files go into `<name>.partial` until
@@ -124,9 +142,60 @@ Tools that read an extracted game usually want `<name>`, the folder that holds `
 - If the folders already exist, the button reads **Replace**. Cartwrite only replaces folders
   that are an earlier extraction.
 
+### Build a NUP
+
+NUP is a container for a game's decrypted files, from a draft specification
+([a55uka/nup](https://github.com/a55uka/nup)). It is meant for emulators and is experimental:
+few programs read it yet.
+
+Choose **NUP** in a card's dropdown and click **Build**, or choose it at the bottom to build every
+selected game. The NUP is written next to the source files (or to the output folder), named like
+the XCI would be but ending in `.nup`. It holds:
+
+- the base game's `exefs` and `romfs`, as they are;
+- the update applied to the game, as a complete copy (the update's `exefs` and the patched
+  `romfs`). A file the update doesn't change is stored only once, so this costs little space;
+- each DLC's `romfs`, with its DLC update applied;
+- for each program, its `main.npdm` and build id, and for the game its control data, icon, name,
+  publisher and version.
+
+Notes:
+
+- A base game is required.
+- **Compress** (on by default) stores each file with zstd. With it off, every file is stored as it
+  is: the NUP is bigger, but a program can read any part of a file without unpacking it first.
+  Files over 256 MB are always stored as they are.
+- The files are read straight from the NSPs and XCIs; no unpacked copy is written to disk. NSZ
+  and XCZ input is decompressed to a temporary folder first, as for extracting.
+- The NUP has no tickets or signatures and is not for a real console.
+- Command line: `cartwrite-cli nup [-o DIR] [--no-compress] <files...>`.
+
+### Open a NUP
+
+NUP files can be added like any other file. Each one shows up as a game card with its base game,
+update and DLC, read from the NUP's own records. From there:
+
+- **Folder** extracts it, in the same layout as extracting an NSP or XCI. The update in a NUP
+  already holds the whole game, so that is what goes into the folder. The control data and icon
+  come from the NUP; the boot logo isn't in a NUP, so there is no `logo` folder. Every file is
+  checked against the checksum stored in the NUP as it is written.
+- **NUP** builds a new NUP. Drop the NUP together with a DLC's NSP or XCI to get a NUP with the
+  DLC added: the files already in the NUP are copied exactly as they are stored, and only the DLC
+  is packed. DLC in the NUP with the same ID as a newer one you add is replaced.
+- **XCI** and **Separate NSPs** aren't offered: a NUP holds the game's decrypted files, not the
+  NCAs those are made of.
+
+A few combinations can't work and are refused with a reason:
+
+- An update from an NSP or XCI can't be applied to a game in a NUP, because an update patches
+  the game's NCAs. Make the NUP from the game's NSP or XCI instead.
+- A game in a NUP can't be extracted together with DLC from NSPs. Build a NUP with both first,
+  then extract that.
+- If the same title is in both a NUP and an NSP or XCI, the NSP or XCI copy is used.
+
 ### Save as separate NSPs
 
-Click **NSPs…** on a game card, pick a folder and click **Save**. The base game, the update and
+Choose **Separate NSPs** on a game card and click **Save…**, pick a folder and click **Save**. The base game, the update and
 each DLC are written to an NSP of their own, named like `Name (DLC) [titleid][v1.0].nsp`. This
 works from any input, including an XCI that holds a game with its update and DLC.
 
@@ -237,6 +306,8 @@ cartwrite-cli info  [--regions | --regions-from URL|DIR] <files or folders...>
 cartwrite-cli check [--titledb URL|FILE] [--refresh] <files or folders...>
 cartwrite-cli build [-o DIR] [--no-rsv] [--fat32] [--deltas] [--keys FILE] <files or folders...>
 cartwrite-cli extract [-o DIR] [--with-dlc] [--overwrite] [--keys FILE] <files or folders...>
+cartwrite-cli nsp [-o DIR] [--no-rsv] [--deltas] [--keys FILE] <files or folders...>
+cartwrite-cli nup [-o DIR] [--no-compress] [--keys FILE] <files or folders...>
 ```
 
 - `info` lists every game found, with each title's version, size, required firmware and source.
@@ -252,6 +323,10 @@ cartwrite-cli extract [-o DIR] [--with-dlc] [--overwrite] [--keys FILE] <files o
 - `extract` writes one folder per game into `DIR` (default `output`). `--with-dlc` also
   extracts DLC, into a `<name> DLC` folder next to the game's. `--overwrite` replaces an
   earlier extraction.
+- `nsp` writes each title to an NSP of its own, in a folder per game inside `DIR`.
+- `nup` writes one NUP per game into `DIR` (default `output`). `--no-compress` stores every file
+  as it is. NUP files can be inputs too, for example a NUP and a DLC's NSP to add the DLC.
+- `info` and `extract` also read NUP files.
 - `--keys` points at a specific `prod.keys`.
 
 The exit code is non-zero if any game failed.
@@ -291,8 +366,9 @@ cargo test --workspace
 
 - NCA2 and older content from the Switch's earliest firmware isn't supported.
 - Content with a personalized (console-bound) ticket can't be converted.
-- Output is an XCI or an extracted folder. NSP output, NSZ compression, trimming and
+- Output is an XCI, a NUP, separate NSPs or an extracted folder. NSZ compression, trimming and
   verification from NSC_Builder aren't ported yet.
+- A NUP can't be turned back into an XCI or NSPs.
 - Sparse storage (used by a few titles whose base data ships in the update) can't be extracted
   yet.
 
@@ -301,7 +377,11 @@ cargo test --workspace
 Cartwrite is a rewrite inspired by [NSC_Builder](https://github.com/julesontheroad/NSC_BUILDER)
 by julesontheroad. The XCI layout, title rights conversion, required system version patching
 and file naming follow NSC_Builder. Format details were checked against
-[LibHac](https://github.com/thealexbarney/libhac).
+[LibHac](https://github.com/thealexbarney/libhac). NUP output follows the draft
+[NUP specification](https://github.com/a55uka/nup) by a55uka, and its layout (the base game, the
+update applied to it and each DLC as packages of their own) follows the NUP that
+[Game Format Converter Enhanced](https://github.com/Xarishark/Game-Format-Converter-Enhanced)
+by Xarishark makes.
 
 Cartwrite is not affiliated with or endorsed by NSC_Builder's author or by Nintendo. It contains
 no keys or copyrighted game content. You need to supply your own `prod.keys` from your own

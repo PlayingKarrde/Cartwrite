@@ -76,6 +76,17 @@ enum Payload {
 }
 
 /// Builds `output` (a `.xci` path) from the given titles. Returns the files written.
+/// An XCI or NSP is made of the titles' NCAs, which a NUP doesn't have.
+fn refuse_nup(titles: &[&Title]) -> Result<()> {
+    match titles.iter().find(|t| t.from_nup()) {
+        Some(t) => Err(crate::Error::Unsupported(format!(
+            "{} is a NUP, which holds the game's decrypted files rather than the NCAs an XCI or NSP is made of",
+            t.source.file_name().unwrap_or_default().to_string_lossy()
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub fn build_xci(
     keys: &Keys,
     titles: &[&Title],
@@ -87,6 +98,7 @@ pub fn build_xci(
     if titles.is_empty() {
         return fmt_err("nothing selected to build");
     }
+    refuse_nup(titles)?;
     let mut sources = Sources::default();
 
     // 1. Prepare every NCA header.
@@ -276,6 +288,7 @@ pub fn build_nsp(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<PathBuf>> {
+    refuse_nup(&[title])?;
     let mut sources = Sources::default();
     let items = prepare_items(keys, &[title], opts, cancel, progress, &mut sources)?;
     let header = pfs0_header(&items.iter().map(|i| (i.name.as_str(), i.size)).collect::<Vec<_>>());
@@ -678,7 +691,7 @@ mod tests {
         for t in &titles {
             let out = tmp.path().join(format!("{:016X}.nsp", t.title_id));
             let written = build_nsp(&keys, t, &out, &BuildOptions::default(), &cancel, &mut |_| {}).unwrap();
-            assert_eq!(written, [out.clone()]);
+            assert_eq!(written, std::slice::from_ref(&out));
             let back = scan_file(&out, &keys).unwrap();
             assert_eq!(back.len(), 1);
             let b = &back[0];

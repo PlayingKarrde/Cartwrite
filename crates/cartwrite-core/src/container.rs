@@ -15,6 +15,8 @@ const MAX_STRING_TABLE: usize = 16 << 20;
 pub enum ContainerKind {
     Nsp,
     Xci,
+    /// A NUP: the game's decrypted files, with no NCAs (see [`crate::nup`]).
+    Nup,
 }
 
 #[derive(Clone, Debug)]
