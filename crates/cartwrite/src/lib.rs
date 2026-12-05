@@ -7,6 +7,7 @@ mod icon;
 mod theme;
 mod worker;
 
+pub use cartwrite_core;
 pub use eframe;
 
 /// Window options for the desktop platforms.

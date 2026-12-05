@@ -59,6 +59,7 @@ Put `prod.keys` in any of these places and Cartwrite will find it:
 - `%USERPROFILE%\.switch\prod.keys` (Windows) or `~/.switch/prod.keys` (Linux, macOS)
 - next to the Cartwrite executable
 - a `Keys` folder next to the executable
+- on Android, the `switch` or `Download` folder of internal storage
 
 You can also pick the file in Settings. The badge in the top right turns green once the keys
 are loaded and shows the newest master key they contain.

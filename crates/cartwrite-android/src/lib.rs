@@ -12,6 +12,11 @@ fn android_main(app: AndroidApp) {
     );
     std::panic::set_hook(Box::new(|info| log::error!("{info}")));
 
+    // An app has no user cache folder for `dirs` to find, so keep downloads in the app's own data folder.
+    if let Some(data) = app.internal_data_path() {
+        cartwrite::cartwrite_core::titledb::set_cache_dir(data.join("cache"));
+    }
+
     let options = cartwrite::eframe::NativeOptions {
         // eframe's docs call this a folder, but it is the settings file itself.
         persistence_path: app.internal_data_path().map(|d| d.join("app.ron")),

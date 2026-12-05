@@ -79,6 +79,8 @@ pub struct Browser<P> {
     error: Option<String>,
     /// Files ticked so far, for [`Kind::Files`].
     selected: HashSet<PathBuf>,
+    /// Whether the folder was listed with access to shared storage. Without it, files may be missing.
+    listed_with_access: bool,
 }
 
 struct Entry {
@@ -97,7 +99,15 @@ impl<P: Copy> Browser<P> {
             .filter(|d| d.is_dir())
             .or_else(|| roots().into_iter().map(|r| r.1).find(|d| d.is_dir()))
             .unwrap_or_else(|| PathBuf::from("/"));
-        let mut b = Self { purpose, req, dir: PathBuf::new(), entries: Vec::new(), error: None, selected: HashSet::new() };
+        let mut b = Self {
+            purpose,
+            req,
+            dir: PathBuf::new(),
+            entries: Vec::new(),
+            error: None,
+            selected: HashSet::new(),
+            listed_with_access: false,
+        };
         b.open_dir(dir);
         b
     }
@@ -107,6 +117,7 @@ impl<P: Copy> Browser<P> {
     }
 
     fn open_dir(&mut self, dir: PathBuf) {
+        self.listed_with_access = storage::has_access();
         self.entries.clear();
         self.error = None;
         match std::fs::read_dir(&dir) {
@@ -142,6 +153,10 @@ impl<P: Copy> Browser<P> {
         // Leaves room for the title, the location row, the buttons and the frame's margins.
         let list_h = (screen.height() - 250.0).max(120.0);
         let has_access = storage::has_access();
+        if has_access && !self.listed_with_access {
+            // Access was just granted: list the folder again, now with everything in it.
+            self.open_dir(self.dir.clone());
+        }
         let mut result = None;
         let mut go_to = None;
 

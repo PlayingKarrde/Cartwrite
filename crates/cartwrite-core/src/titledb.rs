@@ -163,8 +163,16 @@ pub(crate) fn is_url(source: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
+static CACHE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps the downloaded title database and region index in `dir`, for platforms without a user cache folder,
+/// such as Android, where an app has a cache folder of its own. Has no effect after the first call.
+pub fn set_cache_dir(dir: PathBuf) {
+    let _ = CACHE_DIR.set(dir);
+}
+
 pub(crate) fn cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("Cartwrite"))
+    CACHE_DIR.get().cloned().or_else(|| dirs::cache_dir().map(|d| d.join("Cartwrite")))
 }
 
 /// Loads the cached copy if it was downloaded from `source`.

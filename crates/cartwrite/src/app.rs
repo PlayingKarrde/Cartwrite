@@ -297,6 +297,26 @@ impl Job {
     }
 }
 
+// Where prod.keys is found without picking it (see `Keys::default_locations`), for the hints.
+#[cfg(windows)]
+const KEYS_REQUIRED: &str =
+    "prod.keys is required. Put it in %USERPROFILE%\\.switch\\, next to the app, or click the red badge above.";
+#[cfg(windows)]
+const KEYS_FOUND_IN: &str = "Also found automatically next to the app, in .\\Keys\\ or %USERPROFILE%\\.switch\\";
+#[cfg(all(unix, not(target_os = "android")))]
+const KEYS_REQUIRED: &str = "prod.keys is required. Put it in ~/.switch/, next to the app, or click the red badge above.";
+#[cfg(all(unix, not(target_os = "android")))]
+const KEYS_FOUND_IN: &str = "Also found automatically next to the app, in ./Keys/ or ~/.switch/";
+#[cfg(target_os = "android")]
+const KEYS_REQUIRED: &str =
+    "prod.keys is required. Put it in the switch or Download folder of internal storage, or tap the red badge above.";
+#[cfg(target_os = "android")]
+const KEYS_FOUND_IN: &str = "Also found automatically in the switch or Download folder of internal storage";
+#[cfg(not(target_os = "android"))]
+const KEYS_MISSING: &str = "prod.keys missing. Click to locate.";
+#[cfg(target_os = "android")]
+const KEYS_MISSING: &str = "prod.keys missing. Tap to locate.";
+
 /// What a file or folder pick is for; see [`App::pick`].
 #[derive(Clone, Copy)]
 enum Pick {
@@ -935,7 +955,7 @@ impl App {
                             .on_hover_text(format!("{}\nNewest master key: {mk:#04x}", k.path.display()));
                     }
                     None => {
-                        let r = status_pill(ui, p.err, "prod.keys missing. Click to locate.")
+                        let r = status_pill(ui, p.err, KEYS_MISSING)
                             .interact(egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(self.keys_error.clone().unwrap_or_default());
@@ -1229,7 +1249,7 @@ impl App {
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(below).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
                 ui.label(
-                    RichText::new("prod.keys is required. Put it in %USERPROFILE%\\.switch\\, next to the app, or click the red badge above.")
+                    RichText::new(KEYS_REQUIRED)
                         .color(p.warn),
                 );
             });
@@ -1524,7 +1544,7 @@ impl App {
                     choose_keys = true;
                 }
                 ui.label(
-                    RichText::new("Also found automatically next to the app, in .\\Keys\\ or %USERPROFILE%\\.switch\\")
+                    RichText::new(KEYS_FOUND_IN)
                         .size(12.0)
                         .color(p.text_faint),
                 );
@@ -2397,6 +2417,14 @@ impl eframe::App for App {
             if let Some(picked) = browser.show(ctx, frame) {
                 let purpose = browser.purpose();
                 self.browser = None;
+                // The browser may have just been given access to shared storage, where prod.keys can be found
+                // without picking it.
+                if self.keys.is_none() {
+                    self.load_keys();
+                    if self.keys.is_some() {
+                        self.rescan_all(ctx);
+                    }
+                }
                 self.picked(ctx, purpose, picked);
             }
         }
