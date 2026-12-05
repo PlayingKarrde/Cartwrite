@@ -352,6 +352,31 @@ Run the tests with:
 cargo test --workspace
 ```
 
+### Android (command line, experimental)
+
+`cartwrite-cli` also builds for Android, for handhelds and phones. The desktop app doesn't.
+You need the Android NDK (any recent version; r21 works too) and Python 3.10 or later.
+
+```
+python packaging/build-android.py
+```
+
+This finds the NDK under your Android SDK, adds Rust's `aarch64-linux-android` target and builds
+`target/aarch64-linux-android/release/cartwrite-cli`. Use `--ndk DIR` to pick an NDK, `--api` to
+change the minimum Android version (default 29, Android 10) and `--push [SERIAL]` to copy it to a
+device connected over adb, as `/data/local/tmp/cartwrite-cli`.
+
+Then run it from `adb shell`, reading and writing shared storage under `/sdcard`. Put
+`prod.keys` next to the binary or pass `--keys`:
+
+```
+adb push prod.keys /data/local/tmp/
+adb shell /data/local/tmp/cartwrite-cli build -o /sdcard/Download /sdcard/Download/game.nsp
+```
+
+It runs in Termux too: copy it into Termux's home folder, run `termux-setup-storage` once so it
+can reach `~/storage/shared`, and put `prod.keys` in `~/.switch`.
+
 ### Project layout
 
 | Path | Contents |
