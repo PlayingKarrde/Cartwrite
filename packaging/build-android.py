@@ -101,11 +101,12 @@ def cargo_build(package: str, target: str, api: int, ndk: Path) -> None:
     major = ndk_major(ndk)
     if major < 25:
         # Rust links against libunwind, which NDKs before r25 don't have; their libgcc provides the same symbols.
+        # Their default linker for some targets is gold, which Rust warns about, so use lld as newer NDKs do.
         shim = ROOT / "target" / "android-ndk-shim"
         shim.mkdir(parents=True, exist_ok=True)
         (shim / "libunwind.a").write_text("INPUT(-lgcc)\n")
         flags = env.get(f"CARGO_TARGET_{t.upper()}_RUSTFLAGS", "")
-        env[f"CARGO_TARGET_{t.upper()}_RUSTFLAGS"] = f"{flags} -L {shim.as_posix()}".strip()
+        env[f"CARGO_TARGET_{t.upper()}_RUSTFLAGS"] = f"{flags} -L {shim.as_posix()} -C link-arg=-fuse-ld=lld".strip()
     print(f"NDK r{major} at {ndk}, target {target}, API {api}", file=sys.stderr)
 
     subprocess.run(["rustup", "target", "add", target], check=True)
@@ -153,7 +154,8 @@ def build_apk(target: str, api: int, ndk: Path) -> Path:
         for key, value in {
             "VERSION": version,
             "VERSION_CODE": str(major * 10000 + minor * 100 + patch),
-            "MIN_SDK": str(api),
+            # The app needs "All files access", which Android 11 (API 30) introduced.
+            "MIN_SDK": str(max(api, 30)),
             "TARGET_SDK": str(target_sdk),
         }.items():
             manifest = manifest.replace(f"@{key}@", value)

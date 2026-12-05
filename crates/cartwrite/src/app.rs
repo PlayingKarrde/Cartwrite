@@ -18,6 +18,7 @@ use cartwrite_core::util::{format_age, format_size};
 use cartwrite_core::Keys;
 use eframe::egui::{self, Color32, RichText};
 
+use crate::dialog::{Kind, Request};
 use crate::theme::{self, ThemeChoice, ThemeStyle};
 use crate::worker::{
     spawn_jobs, spawn_regions, spawn_scan, spawn_titledb, BuildMsg, RegionMsg, ScanMsg, Task, TitleDbResult, WorkItem,
@@ -296,6 +297,17 @@ impl Job {
     }
 }
 
+/// What a file or folder pick is for; see [`App::pick`].
+#[derive(Clone, Copy)]
+enum Pick {
+    Keys,
+    AddFiles,
+    AddFolder,
+    OutputDir,
+    NspDir,
+    ExtractDir,
+}
+
 /// The "Save as NSPs" dialog.
 struct NspDialog {
     application_id: u64,
@@ -325,6 +337,8 @@ pub struct App {
     show_settings: bool,
     extract_dialog: Option<ExtractDialog>,
     nsp_dialog: Option<NspDialog>,
+    /// The in-app file browser, while one is open (Android only).
+    browser: Option<crate::dialog::Browser<Pick>>,
     show_log: bool,
     pending_rescan: bool,
     scanned: HashSet<PathBuf>,
@@ -413,6 +427,7 @@ impl App {
             show_settings: false,
             extract_dialog: None,
             nsp_dialog: None,
+            browser: None,
             show_log: false,
             pending_rescan: false,
             scanned: HashSet::new(),
@@ -948,34 +963,69 @@ impl App {
     }
 
     fn pick_keys(&mut self, ctx: &egui::Context) {
-        if let Some(p) = crate::dialog::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
-            self.settings.keys_path = Some(p);
-            self.load_keys();
-            if self.keys.is_some() {
-                self.rescan_all(ctx);
-            }
-        }
+        let req = Request::new(Kind::File, "Choose prod.keys").filter("Keys", &["keys", "txt"]);
+        self.pick(ctx, Pick::Keys, req);
     }
 
     fn add_files_dialog(&mut self, ctx: &egui::Context) {
-        let mut d = crate::dialog::FileDialog::new().add_filter("Switch content", &EXTENSIONS);
-        if let Some(dir) = &self.settings.last_dir {
-            d = d.set_directory(dir);
-        }
-        if let Some(files) = d.pick_files() {
-            self.settings.last_dir = files.first().and_then(|f| f.parent().map(Path::to_path_buf));
-            self.add_paths(ctx, files);
-        }
+        let req = Request::new(Kind::Files, "Add files")
+            .filter("Switch content", &EXTENSIONS)
+            .start(self.settings.last_dir.as_deref());
+        self.pick(ctx, Pick::AddFiles, req);
     }
 
     fn add_folder_dialog(&mut self, ctx: &egui::Context) {
-        let mut d = crate::dialog::FileDialog::new();
-        if let Some(dir) = &self.settings.last_dir {
-            d = d.set_directory(dir);
+        let req = Request::new(Kind::Folder, "Add a folder").start(self.settings.last_dir.as_deref());
+        self.pick(ctx, Pick::AddFolder, req);
+    }
+
+    /// Asks the user for files or a folder for `purpose`. On the desktop the system dialog runs now; on Android the
+    /// in-app browser opens, and [`Self::picked`] runs when it closes.
+    fn pick(&mut self, ctx: &egui::Context, purpose: Pick, req: Request) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let picked = crate::dialog::run_system_dialog(req);
+            self.picked(ctx, purpose, picked);
         }
-        if let Some(dir) = d.pick_folder() {
-            self.settings.last_dir = Some(dir.clone());
-            self.add_paths(ctx, vec![dir]);
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+            self.browser = Some(crate::dialog::Browser::new(purpose, req));
+        }
+    }
+
+    /// Handles the result of [`Self::pick`]: what was picked, or `None` if the user cancelled.
+    fn picked(&mut self, ctx: &egui::Context, purpose: Pick, picked: Option<Vec<PathBuf>>) {
+        let Some(paths) = picked.filter(|p| !p.is_empty()) else { return };
+        let first = paths[0].clone();
+        match purpose {
+            Pick::Keys => {
+                self.settings.keys_path = Some(first);
+                self.load_keys();
+                if self.keys.is_some() {
+                    self.rescan_all(ctx);
+                }
+            }
+            Pick::AddFiles => {
+                // "Add this folder" in the in-app browser returns the folder itself.
+                self.settings.last_dir = if first.is_dir() { Some(first) } else { first.parent().map(Path::to_path_buf) };
+                self.add_paths(ctx, paths);
+            }
+            Pick::AddFolder => {
+                self.settings.last_dir = Some(first);
+                self.add_paths(ctx, paths);
+            }
+            Pick::OutputDir => self.settings.output_dir = Some(first),
+            Pick::NspDir => {
+                if let Some(dlg) = &mut self.nsp_dialog {
+                    dlg.dir = first;
+                }
+            }
+            Pick::ExtractDir => {
+                if let Some(dlg) = &mut self.extract_dialog {
+                    dlg.dir = first;
+                }
+            }
         }
     }
 
@@ -1037,9 +1087,9 @@ impl App {
                 None => "Files are written next to their source files. Click to pick a folder.".into(),
             };
             if theme::secondary_button(ui, true, format!("{label}  ⏷")).on_hover_text(hover).clicked() {
-                if let Some(d) = crate::dialog::FileDialog::new().pick_folder() {
-                    self.settings.output_dir = Some(d);
-                }
+                let req = Request::new(Kind::Folder, "Choose the output folder")
+                    .start(self.settings.output_dir.as_deref().or(self.settings.last_dir.as_deref()));
+                self.pick(&ui.ctx().clone(), Pick::OutputDir, req);
             }
             if self.settings.output_dir.is_some() && theme::icon_button(ui, true, "✕", "Use source folder").clicked() {
                 self.settings.output_dir = None;
@@ -1418,7 +1468,7 @@ impl App {
     fn settings_modal(&mut self, ctx: &egui::Context) {
         let p = theme::palette_for(theme::style(), ctx.theme() == egui::Theme::Dark);
         let mut close = false;
-        let mut reload = false;
+        let mut choose_keys = false;
         let mut titledb_action: Option<bool> = None; // Some(force) to (re)load the database
         let mut regions_action: Option<bool> = None;
         let max_h = (ctx.content_rect().height() - 120.0).max(200.0);
@@ -1471,10 +1521,7 @@ impl App {
                 });
                 ui.add_space(4.0);
                 if theme::secondary_button(ui, self.job.is_none(), "Choose prod.keys…").clicked() {
-                    if let Some(path) = crate::dialog::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
-                        self.settings.keys_path = Some(path);
-                        reload = true;
-                    }
+                    choose_keys = true;
                 }
                 ui.label(
                     RichText::new("Also found automatically next to the app, in .\\Keys\\ or %USERPROFILE%\\.switch\\")
@@ -1558,16 +1605,13 @@ impl App {
         if let Some(force) = titledb_action {
             self.load_titledb(ctx, force);
         }
-        if reload {
-            self.load_keys();
-            if self.keys.is_some() {
-                self.rescan_all(ctx);
-            }
+        if choose_keys {
+            self.pick_keys(ctx);
         }
     }
 
     fn nsp_modal(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.nsp_dialog.take() else { return };
+        let Some(dlg) = self.nsp_dialog.take() else { return };
         let Some(g) = self.games.iter().find(|g| g.game.application_id == dlg.application_id) else { return };
         let p = theme::palette_for(theme::style(), ctx.theme() == egui::Theme::Dark);
         let can_start = self.keys.is_some() && !self.busy();
@@ -1575,6 +1619,7 @@ impl App {
             g.chosen().iter().map(|t| format!("{}.nsp", cartwrite_core::plan::title_stem(&g.game.name, t))).collect();
         let mut close = false;
         let mut start = false;
+        let mut choose_dir = false;
         let modal = egui::Modal::new(egui::Id::new("nsp")).frame(modal_frame(&p)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.set_max_width(460.0);
@@ -1599,9 +1644,7 @@ impl App {
             section(ui, "DESTINATION");
             let label = format!("{}  ⏷", short_path(&dlg.dir, 40));
             if theme::secondary_button(ui, true, label).on_hover_text(dlg.dir.display().to_string()).clicked() {
-                if let Some(d) = crate::dialog::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
-                    dlg.dir = d;
-                }
+                choose_dir = true;
             }
 
             section(ui, "FILES");
@@ -1632,7 +1675,12 @@ impl App {
             self.settings.nsp_dir = Some(dlg.dir.clone());
             self.start(ctx, Format::Nsps, vec![(dlg.application_id, Some(dlg.dir))], false);
         } else if !(close || modal.should_close()) {
+            let start_dir = dlg.dir.clone();
             self.nsp_dialog = Some(dlg);
+            if choose_dir {
+                let req = Request::new(Kind::Folder, "Choose where to save the NSPs").start(Some(&start_dir));
+                self.pick(ctx, Pick::NspDir, req);
+            }
         }
     }
 
@@ -1648,6 +1696,7 @@ impl App {
         }
         let mut close = false;
         let mut start = false;
+        let mut choose_dir = false;
         let modal = egui::Modal::new(egui::Id::new("extract")).frame(modal_frame(&p)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.set_max_width(460.0);
@@ -1687,9 +1736,7 @@ impl App {
             section(ui, "DESTINATION");
             let label = format!("{}  ⏷", short_path(&dlg.dir, 40));
             if theme::secondary_button(ui, true, label).on_hover_text(dlg.dir.display().to_string()).clicked() {
-                if let Some(d) = crate::dialog::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
-                    dlg.dir = d;
-                }
+                choose_dir = true;
             }
             let stem = g.extract_stem(dlg.with_dlc);
             let target = dlg.dir.join(&stem);
@@ -1747,7 +1794,12 @@ impl App {
             }
             self.start(ctx, Format::Folder, vec![(dlg.application_id, Some(dlg.dir))], dlg.with_dlc);
         } else if !(close || modal.should_close()) {
+            let start_dir = dlg.dir.clone();
             self.extract_dialog = Some(dlg);
+            if choose_dir {
+                let req = Request::new(Kind::Folder, "Choose where to extract to").start(Some(&start_dir));
+                self.pick(ctx, Pick::ExtractDir, req);
+            }
         }
     }
 }
@@ -2339,6 +2391,14 @@ impl eframe::App for App {
         }
         if self.nsp_dialog.is_some() {
             self.nsp_modal(ctx);
+        }
+        if let Some(browser) = &mut self.browser {
+            let frame = modal_frame(&theme::palette_for(theme::style(), ctx.theme() == egui::Theme::Dark));
+            if let Some(picked) = browser.show(ctx, frame) {
+                let purpose = browser.purpose();
+                self.browser = None;
+                self.picked(ctx, purpose, picked);
+            }
         }
 
         if hovering && !self.games.is_empty() {

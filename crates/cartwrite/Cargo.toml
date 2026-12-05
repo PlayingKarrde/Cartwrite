@@ -35,6 +35,12 @@ rfd = "0.17"
 # only turn on with its own default features.
 winit = "0.30"
 
+[target.'cfg(target_os = "android")'.dependencies]
+# For Android's "All files access" permission, which the file browser needs (see src/dialog.rs).
+jni = "0.22"
+log = "0.4"
+ndk-context = "0.1"
+
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 winresource = "0.1"

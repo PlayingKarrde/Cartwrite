@@ -357,8 +357,10 @@ cargo test --workspace
 Cartwrite also builds for Android, for handhelds and phones. You need the Android NDK (any
 recent version; r21 works too) and Python 3.10 or later.
 
-The app is a work in progress: it runs, but it can't pick files yet. To build it as an APK,
-which also needs the SDK's build-tools and a platform, plus Java for signing:
+The app is a work in progress. It needs Android 11 or later, and it picks files with a browser
+of its own, which asks for Android's "All files access" permission the first time it opens. To
+build it as an APK, which also needs the SDK's build-tools and a platform, plus Java for
+signing:
 
 ```
 python packaging/build-android.py --app --push
