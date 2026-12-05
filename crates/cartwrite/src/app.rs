@@ -948,7 +948,7 @@ impl App {
     }
 
     fn pick_keys(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
+        if let Some(p) = crate::dialog::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
             self.settings.keys_path = Some(p);
             self.load_keys();
             if self.keys.is_some() {
@@ -958,7 +958,7 @@ impl App {
     }
 
     fn add_files_dialog(&mut self, ctx: &egui::Context) {
-        let mut d = rfd::FileDialog::new().add_filter("Switch content", &EXTENSIONS);
+        let mut d = crate::dialog::FileDialog::new().add_filter("Switch content", &EXTENSIONS);
         if let Some(dir) = &self.settings.last_dir {
             d = d.set_directory(dir);
         }
@@ -969,7 +969,7 @@ impl App {
     }
 
     fn add_folder_dialog(&mut self, ctx: &egui::Context) {
-        let mut d = rfd::FileDialog::new();
+        let mut d = crate::dialog::FileDialog::new();
         if let Some(dir) = &self.settings.last_dir {
             d = d.set_directory(dir);
         }
@@ -1037,7 +1037,7 @@ impl App {
                 None => "Files are written next to their source files. Click to pick a folder.".into(),
             };
             if theme::secondary_button(ui, true, format!("{label}  ⏷")).on_hover_text(hover).clicked() {
-                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                if let Some(d) = crate::dialog::FileDialog::new().pick_folder() {
                     self.settings.output_dir = Some(d);
                 }
             }
@@ -1471,7 +1471,7 @@ impl App {
                 });
                 ui.add_space(4.0);
                 if theme::secondary_button(ui, self.job.is_none(), "Choose prod.keys…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
+                    if let Some(path) = crate::dialog::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
                         self.settings.keys_path = Some(path);
                         reload = true;
                     }
@@ -1599,7 +1599,7 @@ impl App {
             section(ui, "DESTINATION");
             let label = format!("{}  ⏷", short_path(&dlg.dir, 40));
             if theme::secondary_button(ui, true, label).on_hover_text(dlg.dir.display().to_string()).clicked() {
-                if let Some(d) = rfd::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
+                if let Some(d) = crate::dialog::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
                     dlg.dir = d;
                 }
             }
@@ -1687,7 +1687,7 @@ impl App {
             section(ui, "DESTINATION");
             let label = format!("{}  ⏷", short_path(&dlg.dir, 40));
             if theme::secondary_button(ui, true, label).on_hover_text(dlg.dir.display().to_string()).clicked() {
-                if let Some(d) = rfd::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
+                if let Some(d) = crate::dialog::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
                     dlg.dir = d;
                 }
             }
@@ -2263,13 +2263,14 @@ fn fmt_secs(s: f64) -> String {
     }
 }
 
-/// Opens the system file manager with `p` selected.
+/// Opens the system file manager with `p` selected. Does nothing on Android.
+#[cfg_attr(target_os = "android", allow(unused_variables))]
 fn reveal(p: &Path) {
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg("/select,").arg(p).spawn();
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     if let Some(dir) = p.parent() {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }

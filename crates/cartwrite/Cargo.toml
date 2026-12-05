@@ -4,17 +4,36 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "cartwrite"
 path = "src/main.rs"
 
 [dependencies]
 cartwrite-core = { path = "../cartwrite-core" }
-eframe = { version = "0.36", features = ["persistence"] }
+# eframe's default features, less accesskit, which its Android NativeActivity backend doesn't support; desktop
+# builds add it back below.
+eframe = { version = "0.36", default-features = false, features = [
+    "default_fonts",
+    "links",
+    "persistence",
+    "wayland",
+    "web_screen_reader",
+    "wgpu",
+    "x11",
+] }
 egui_extras = { version = "0.36", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["accesskit"] }
+rfd = "0.17"
+# Not used directly: keeps eframe's default winit features (Wayland window decorations and so on), which eframe can
+# only turn on with its own default features.
+winit = "0.30"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }

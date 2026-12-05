@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/cartwrite-core", "crates/cartwrite", "crates/cartwrite-cli"]
+members = ["crates/cartwrite-core", "crates/cartwrite", "crates/cartwrite-cli", "crates/cartwrite-android"]
+# cartwrite-android only builds for Android; see packaging/build-android.py.
+default-members = ["crates/cartwrite-core", "crates/cartwrite", "crates/cartwrite-cli"]
 
 [workspace.package]
 version = "0.1.5"

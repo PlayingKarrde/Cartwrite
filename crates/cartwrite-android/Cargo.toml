@@ -1,0 +1,21 @@
+[package]
+name = "cartwrite-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The app as a native library for an Android NativeActivity. packaging/build-android.py builds it into an APK.
+[lib]
+name = "cartwrite"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[target.'cfg(target_os = "android")'.dependencies]
+cartwrite = { path = "../cartwrite" }
+eframe = { version = "0.36", default-features = false, features = ["android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+android_logger = "0.15"
+log = "0.4"
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

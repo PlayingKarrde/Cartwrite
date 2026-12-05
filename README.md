@@ -352,10 +352,22 @@ Run the tests with:
 cargo test --workspace
 ```
 
-### Android (command line, experimental)
+### Android (experimental)
 
-`cartwrite-cli` also builds for Android, for handhelds and phones. The desktop app doesn't.
-You need the Android NDK (any recent version; r21 works too) and Python 3.10 or later.
+Cartwrite also builds for Android, for handhelds and phones. You need the Android NDK (any
+recent version; r21 works too) and Python 3.10 or later.
+
+The app is a work in progress: it runs, but it can't pick files yet. To build it as an APK,
+which also needs the SDK's build-tools and a platform, plus Java for signing:
+
+```
+python packaging/build-android.py --app --push
+```
+
+This writes a debug-signed `target/android/Cartwrite-<version>-arm64-v8a.apk`, and `--push`
+installs and starts it on the connected device. Its log goes to `adb logcat -s cartwrite`.
+
+The command-line version works fully:
 
 ```
 python packaging/build-android.py
