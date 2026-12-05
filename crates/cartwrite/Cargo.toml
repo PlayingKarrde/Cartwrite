@@ -31,8 +31,8 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["accesskit"] }
 rfd = "0.17"
-# Not used directly: keeps eframe's default winit features (Wayland window decorations and so on), which eframe can
-# only turn on with its own default features.
+# The winit eframe uses, with its default features (Wayland window decorations and so on), which eframe can only turn
+# on with its own default features. lib.rs also uses it to pick X11 over Wayland on Linux.
 winit = "0.30"
 
 [target.'cfg(target_os = "android")'.dependencies]
