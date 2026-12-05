@@ -18,6 +18,7 @@ use cartwrite_core::util::{format_age, format_size};
 use cartwrite_core::Keys;
 use eframe::egui::{self, Color32, RichText};
 
+use crate::dialog::{Kind, Request};
 use crate::theme::{self, ThemeChoice, ThemeStyle};
 use crate::worker::{
     spawn_jobs, spawn_regions, spawn_scan, spawn_titledb, BuildMsg, RegionMsg, ScanMsg, Task, TitleDbResult, WorkItem,
@@ -296,6 +297,37 @@ impl Job {
     }
 }
 
+// Where prod.keys is found without picking it (see `Keys::default_locations`), for the hints.
+#[cfg(windows)]
+const KEYS_REQUIRED: &str =
+    "prod.keys is required. Put it in %USERPROFILE%\\.switch\\, next to the app, or click the red badge above.";
+#[cfg(windows)]
+const KEYS_FOUND_IN: &str = "Also found automatically next to the app, in .\\Keys\\ or %USERPROFILE%\\.switch\\";
+#[cfg(all(unix, not(target_os = "android")))]
+const KEYS_REQUIRED: &str = "prod.keys is required. Put it in ~/.switch/, next to the app, or click the red badge above.";
+#[cfg(all(unix, not(target_os = "android")))]
+const KEYS_FOUND_IN: &str = "Also found automatically next to the app, in ./Keys/ or ~/.switch/";
+#[cfg(target_os = "android")]
+const KEYS_REQUIRED: &str =
+    "prod.keys is required. Put it in the switch or Download folder, or tap the red badge above.";
+#[cfg(target_os = "android")]
+const KEYS_FOUND_IN: &str = "Also found automatically in the switch or Download folder of internal storage";
+#[cfg(not(target_os = "android"))]
+const KEYS_MISSING: &str = "prod.keys missing. Click to locate.";
+#[cfg(target_os = "android")]
+const KEYS_MISSING: &str = "prod.keys missing. Tap to locate.";
+
+/// What a file or folder pick is for; see [`App::pick`].
+#[derive(Clone, Copy)]
+enum Pick {
+    Keys,
+    AddFiles,
+    AddFolder,
+    OutputDir,
+    NspDir,
+    ExtractDir,
+}
+
 /// The "Save as NSPs" dialog.
 struct NspDialog {
     application_id: u64,
@@ -325,6 +357,8 @@ pub struct App {
     show_settings: bool,
     extract_dialog: Option<ExtractDialog>,
     nsp_dialog: Option<NspDialog>,
+    /// The in-app file browser, while one is open (Android only).
+    browser: Option<crate::dialog::Browser<Pick>>,
     show_log: bool,
     pending_rescan: bool,
     scanned: HashSet<PathBuf>,
@@ -413,6 +447,7 @@ impl App {
             show_settings: false,
             extract_dialog: None,
             nsp_dialog: None,
+            browser: None,
             show_log: false,
             pending_rescan: false,
             scanned: HashSet::new(),
@@ -920,7 +955,7 @@ impl App {
                             .on_hover_text(format!("{}\nNewest master key: {mk:#04x}", k.path.display()));
                     }
                     None => {
-                        let r = status_pill(ui, p.err, "prod.keys missing. Click to locate.")
+                        let r = status_pill(ui, p.err, KEYS_MISSING)
                             .interact(egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(self.keys_error.clone().unwrap_or_default());
@@ -948,34 +983,69 @@ impl App {
     }
 
     fn pick_keys(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
-            self.settings.keys_path = Some(p);
-            self.load_keys();
-            if self.keys.is_some() {
-                self.rescan_all(ctx);
-            }
-        }
+        let req = Request::new(Kind::File, "Choose prod.keys").filter("Keys", &["keys", "txt"]);
+        self.pick(ctx, Pick::Keys, req);
     }
 
     fn add_files_dialog(&mut self, ctx: &egui::Context) {
-        let mut d = rfd::FileDialog::new().add_filter("Switch content", &EXTENSIONS);
-        if let Some(dir) = &self.settings.last_dir {
-            d = d.set_directory(dir);
-        }
-        if let Some(files) = d.pick_files() {
-            self.settings.last_dir = files.first().and_then(|f| f.parent().map(Path::to_path_buf));
-            self.add_paths(ctx, files);
-        }
+        let req = Request::new(Kind::Files, "Add files")
+            .filter("Switch content", &EXTENSIONS)
+            .start(self.settings.last_dir.as_deref());
+        self.pick(ctx, Pick::AddFiles, req);
     }
 
     fn add_folder_dialog(&mut self, ctx: &egui::Context) {
-        let mut d = rfd::FileDialog::new();
-        if let Some(dir) = &self.settings.last_dir {
-            d = d.set_directory(dir);
+        let req = Request::new(Kind::Folder, "Add a folder").start(self.settings.last_dir.as_deref());
+        self.pick(ctx, Pick::AddFolder, req);
+    }
+
+    /// Asks the user for files or a folder for `purpose`. On the desktop the system dialog runs now; on Android the
+    /// in-app browser opens, and [`Self::picked`] runs when it closes.
+    fn pick(&mut self, ctx: &egui::Context, purpose: Pick, req: Request) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let picked = crate::dialog::run_system_dialog(req);
+            self.picked(ctx, purpose, picked);
         }
-        if let Some(dir) = d.pick_folder() {
-            self.settings.last_dir = Some(dir.clone());
-            self.add_paths(ctx, vec![dir]);
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+            self.browser = Some(crate::dialog::Browser::new(purpose, req));
+        }
+    }
+
+    /// Handles the result of [`Self::pick`]: what was picked, or `None` if the user cancelled.
+    fn picked(&mut self, ctx: &egui::Context, purpose: Pick, picked: Option<Vec<PathBuf>>) {
+        let Some(paths) = picked.filter(|p| !p.is_empty()) else { return };
+        let first = paths[0].clone();
+        match purpose {
+            Pick::Keys => {
+                self.settings.keys_path = Some(first);
+                self.load_keys();
+                if self.keys.is_some() {
+                    self.rescan_all(ctx);
+                }
+            }
+            Pick::AddFiles => {
+                // "Add this folder" in the in-app browser returns the folder itself.
+                self.settings.last_dir = if first.is_dir() { Some(first) } else { first.parent().map(Path::to_path_buf) };
+                self.add_paths(ctx, paths);
+            }
+            Pick::AddFolder => {
+                self.settings.last_dir = Some(first);
+                self.add_paths(ctx, paths);
+            }
+            Pick::OutputDir => self.settings.output_dir = Some(first),
+            Pick::NspDir => {
+                if let Some(dlg) = &mut self.nsp_dialog {
+                    dlg.dir = first;
+                }
+            }
+            Pick::ExtractDir => {
+                if let Some(dlg) = &mut self.extract_dialog {
+                    dlg.dir = first;
+                }
+            }
         }
     }
 
@@ -1026,83 +1096,101 @@ impl App {
         }
 
         let format = self.settings.format;
+        // A handheld's screen is too narrow for everything on one row: put the action buttons on a second one.
+        let compact = ui.available_width() < 1000.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Output").color(p.text_dim));
-            let label = match &self.settings.output_dir {
-                Some(d) => short_path(d, 42),
-                None => "Same folder as source".into(),
-            };
-            let hover = match &self.settings.output_dir {
-                Some(d) => d.display().to_string(),
-                None => "Files are written next to their source files. Click to pick a folder.".into(),
-            };
-            if theme::secondary_button(ui, true, format!("{label}  ⏷")).on_hover_text(hover).clicked() {
-                if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                    self.settings.output_dir = Some(d);
-                }
+            self.bottom_options(ui, format, compact);
+            if !compact {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.bottom_actions(ui, format));
             }
-            if self.settings.output_dir.is_some() && theme::icon_button(ui, true, "✕", "Use source folder").clicked() {
-                self.settings.output_dir = None;
-            }
-            ui.add_space(14.0);
-            // The options that apply to what the bottom button makes.
-            if matches!(format, Format::Xci | Format::Nsps) {
-                theme::toggle(
-                    ui,
-                    &mut self.settings.patch_rsv,
-                    "Lower required firmware",
-                    "Patch RequiredSystemVersion down to the first firmware that can decrypt the game,\nso consoles on older firmware aren't asked to update.",
-                );
-            }
-            if format == Format::Xci {
-                ui.add_space(6.0);
-                theme::toggle(ui, &mut self.settings.split_fat32, "Split for FAT32", "Split files larger than 4 GB into .xc0, .xc1, … parts");
-            }
-            if format == Format::Nup {
-                theme::toggle(
-                    ui,
-                    &mut self.settings.nup_compress,
-                    "Compress",
-                    "Compress each file with zstd. Off, files are stored as they are: the NUP is bigger,\nbut a program can read any part of a file without unpacking it first.",
-                );
-            }
-            if format == Format::Folder {
-                theme::toggle(
-                    ui,
-                    &mut self.settings.extract_dlc,
-                    "Include DLC",
-                    "Also extract each DLC's data, into a \"<name> DLC\" folder next to the game's.",
-                );
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ids = self.batch_ids();
-                let can = self.keys.is_some() && !self.busy() && !ids.is_empty();
-                let tip = match format {
-                    Format::Nsps | Format::Folder => "Writes to the output folder, for every selected game",
-                    Format::Xci | Format::Nup => "Builds every selected game",
-                };
-                let text = format.batch_button(ids.len());
-                if theme::primary_button(ui, can, &format!("   {text}   ")).on_hover_text(tip).clicked() {
-                    let dlc = self.settings.extract_dlc;
-                    self.start(ui.ctx(), format, ids.into_iter().map(|id| (id, None)).collect(), dlc);
-                }
-                let before = self.settings.format;
-                theme::dropdown(ui, !self.busy(), &mut self.settings.format, &Format::options(), "What to make");
-                if self.settings.format != before {
-                    // A new default for every card: drop the per-card choices.
-                    for g in &mut self.games {
-                        g.format = None;
-                    }
-                }
-                let errors = self.log.iter().filter(|l| l.2).count();
-                let icon = if errors > 0 { format!("☰ {errors}") } else { "☰".into() };
-                let tip = if self.show_log { "Hide activity log" } else { "Show activity log" };
-                if theme::icon_button(ui, true, &icon, tip).clicked() {
-                    self.show_log = !self.show_log;
-                }
-            });
         });
+        if compact {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.bottom_actions(ui, format));
+            });
+        }
+    }
+
+    /// The output folder and the options for `format`, in the bottom bar.
+    fn bottom_options(&mut self, ui: &mut egui::Ui, format: Format, compact: bool) {
+        let p = theme::palette(ui);
+        ui.label(RichText::new("Output").color(p.text_dim));
+        let label = match &self.settings.output_dir {
+            Some(d) => short_path(d, if compact { 28 } else { 42 }),
+            None => "Same folder as source".into(),
+        };
+        let hover = match &self.settings.output_dir {
+            Some(d) => d.display().to_string(),
+            None => "Files are written next to their source files. Click to pick a folder.".into(),
+        };
+        if theme::secondary_button(ui, true, format!("{label}  ⏷")).on_hover_text(hover).clicked() {
+            let req = Request::new(Kind::Folder, "Choose the output folder")
+                .start(self.settings.output_dir.as_deref().or(self.settings.last_dir.as_deref()));
+            self.pick(&ui.ctx().clone(), Pick::OutputDir, req);
+        }
+        if self.settings.output_dir.is_some() && theme::icon_button(ui, true, "✕", "Use source folder").clicked() {
+            self.settings.output_dir = None;
+        }
+        ui.add_space(14.0);
+        // The options that apply to what the bottom button makes.
+        if matches!(format, Format::Xci | Format::Nsps) {
+            theme::toggle(
+                ui,
+                &mut self.settings.patch_rsv,
+                "Lower required firmware",
+                "Patch RequiredSystemVersion down to the first firmware that can decrypt the game,\nso consoles on older firmware aren't asked to update.",
+            );
+        }
+        if format == Format::Xci {
+            ui.add_space(6.0);
+            theme::toggle(ui, &mut self.settings.split_fat32, "Split for FAT32", "Split files larger than 4 GB into .xc0, .xc1, … parts");
+        }
+        if format == Format::Nup {
+            theme::toggle(
+                ui,
+                &mut self.settings.nup_compress,
+                "Compress",
+                "Compress each file with zstd. Off, files are stored as they are: the NUP is bigger,\nbut a program can read any part of a file without unpacking it first.",
+            );
+        }
+        if format == Format::Folder {
+            theme::toggle(
+                ui,
+                &mut self.settings.extract_dlc,
+                "Include DLC",
+                "Also extract each DLC's data, into a \"<name> DLC\" folder next to the game's.",
+            );
+        }
+    }
+
+    /// The log button, the format menu and the button that starts the batch, laid out right to left.
+    fn bottom_actions(&mut self, ui: &mut egui::Ui, format: Format) {
+        let ids = self.batch_ids();
+        let can = self.keys.is_some() && !self.busy() && !ids.is_empty();
+        let tip = match format {
+            Format::Nsps | Format::Folder => "Writes to the output folder, for every selected game",
+            Format::Xci | Format::Nup => "Builds every selected game",
+        };
+        let text = format.batch_button(ids.len());
+        if theme::primary_button(ui, can, &format!("   {text}   ")).on_hover_text(tip).clicked() {
+            let dlc = self.settings.extract_dlc;
+            self.start(ui.ctx(), format, ids.into_iter().map(|id| (id, None)).collect(), dlc);
+        }
+        let before = self.settings.format;
+        theme::dropdown(ui, !self.busy(), &mut self.settings.format, &Format::options(), "What to make");
+        if self.settings.format != before {
+            // A new default for every card: drop the per-card choices.
+            for g in &mut self.games {
+                g.format = None;
+            }
+        }
+        let errors = self.log.iter().filter(|l| l.2).count();
+        let icon = if errors > 0 { format!("☰ {errors}") } else { "☰".into() };
+        let tip = if self.show_log { "Hide activity log" } else { "Show activity log" };
+        if theme::icon_button(ui, true, &icon, tip).clicked() {
+            self.show_log = !self.show_log;
+        }
     }
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
@@ -1130,8 +1218,15 @@ impl App {
     fn drop_zone(&mut self, ui: &mut egui::Ui, hovering: bool) {
         let p = theme::palette(ui);
         let avail = ui.available_rect_before_wrap();
-        let size = egui::vec2(avail.width().min(640.0), 320.0);
-        let rect = egui::Rect::from_center_size(avail.center() - egui::vec2(0.0, 24.0), size);
+        // Room under the zone for the keys hint and the files that couldn't be read.
+        let below = if self.keys.is_none() { 40.0 } else { 0.0 } + if self.scan_errors.is_empty() { 0.0 } else { 90.0 };
+        // On a short screen, such as a handheld's, the zone shrinks and drops its icon, then its description.
+        let height = (avail.height() - below - 24.0).clamp(150.0, 320.0);
+        let show_icon = height >= 300.0;
+        let show_text = height >= 210.0;
+        let size = egui::vec2(avail.width().min(640.0), height);
+        let top = avail.top() + ((avail.height() - height - below) / 2.0 - 12.0).max(0.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(avail.center().x - size.x / 2.0, top), size);
         let zone = ui.allocate_rect(rect, egui::Sense::click());
         let hot = hovering || zone.hovered();
         let t = ui.ctx().animate_bool_with_time(egui::Id::new("dz-hot"), hot, 0.15);
@@ -1146,17 +1241,23 @@ impl App {
             self.add_files_dialog(ui.ctx());
         }
 
-        let inner = rect.shrink2(egui::vec2(40.0, 34.0));
+        let inner = rect.shrink2(egui::vec2(40.0, if show_icon { 34.0 } else { 26.0 }));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 32.0, p.accent.gamma_multiply(0.16));
-            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "⬇", egui::FontId::proportional(28.0), p.accent);
-            ui.add_space(6.0);
-            ui.label(RichText::new("Drop your games here").font(theme::semibold(22.0)).color(p.text));
-            ui.label(
-                RichText::new("Add a game with its update and DLC, or an XCI you built earlier plus a newer update, and get one XCI back.")
-                    .color(p.text_dim),
-            );
+            if show_icon {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 32.0, p.accent.gamma_multiply(0.16));
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "⬇", egui::FontId::proportional(28.0), p.accent);
+                ui.add_space(6.0);
+            }
+            // Android has no drag and drop.
+            let heading = if cfg!(target_os = "android") { "Add your games" } else { "Drop your games here" };
+            ui.label(RichText::new(heading).font(theme::semibold(22.0)).color(p.text));
+            if show_text {
+                ui.label(
+                    RichText::new("Add a game with its update and DLC, or an XCI you built earlier plus a newer update, and get one XCI back.")
+                        .color(p.text_dim),
+                );
+            }
             ui.add_space(12.0);
             let bw = 136.0;
             ui.allocate_ui_with_layout(egui::vec2(bw * 2.0 + 10.0, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1173,19 +1274,19 @@ impl App {
         });
 
         if self.keys.is_none() {
-            let below = egui::Rect::from_min_size(
-                egui::pos2(rect.left(), rect.bottom() + 16.0),
+            let hint = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.bottom() + 12.0),
                 egui::vec2(rect.width(), 40.0),
             );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(below).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(hint).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
                 ui.label(
-                    RichText::new("prod.keys is required. Put it in %USERPROFILE%\\.switch\\, next to the app, or click the red badge above.")
+                    RichText::new(KEYS_REQUIRED)
                         .color(p.warn),
                 );
             });
         }
         if !self.scan_errors.is_empty() {
-            let top = rect.bottom() + if self.keys.is_none() { 56.0 } else { 16.0 };
+            let top = rect.bottom() + if self.keys.is_none() { 52.0 } else { 12.0 };
             let area = egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), 140.0));
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)),
@@ -1418,7 +1519,7 @@ impl App {
     fn settings_modal(&mut self, ctx: &egui::Context) {
         let p = theme::palette_for(theme::style(), ctx.theme() == egui::Theme::Dark);
         let mut close = false;
-        let mut reload = false;
+        let mut choose_keys = false;
         let mut titledb_action: Option<bool> = None; // Some(force) to (re)load the database
         let mut regions_action: Option<bool> = None;
         let max_h = (ctx.content_rect().height() - 120.0).max(200.0);
@@ -1471,13 +1572,10 @@ impl App {
                 });
                 ui.add_space(4.0);
                 if theme::secondary_button(ui, self.job.is_none(), "Choose prod.keys…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Keys", &["keys", "txt"]).pick_file() {
-                        self.settings.keys_path = Some(path);
-                        reload = true;
-                    }
+                    choose_keys = true;
                 }
                 ui.label(
-                    RichText::new("Also found automatically next to the app, in .\\Keys\\ or %USERPROFILE%\\.switch\\")
+                    RichText::new(KEYS_FOUND_IN)
                         .size(12.0)
                         .color(p.text_faint),
                 );
@@ -1558,16 +1656,13 @@ impl App {
         if let Some(force) = titledb_action {
             self.load_titledb(ctx, force);
         }
-        if reload {
-            self.load_keys();
-            if self.keys.is_some() {
-                self.rescan_all(ctx);
-            }
+        if choose_keys {
+            self.pick_keys(ctx);
         }
     }
 
     fn nsp_modal(&mut self, ctx: &egui::Context) {
-        let Some(mut dlg) = self.nsp_dialog.take() else { return };
+        let Some(dlg) = self.nsp_dialog.take() else { return };
         let Some(g) = self.games.iter().find(|g| g.game.application_id == dlg.application_id) else { return };
         let p = theme::palette_for(theme::style(), ctx.theme() == egui::Theme::Dark);
         let can_start = self.keys.is_some() && !self.busy();
@@ -1575,6 +1670,7 @@ impl App {
             g.chosen().iter().map(|t| format!("{}.nsp", cartwrite_core::plan::title_stem(&g.game.name, t))).collect();
         let mut close = false;
         let mut start = false;
+        let mut choose_dir = false;
         let modal = egui::Modal::new(egui::Id::new("nsp")).frame(modal_frame(&p)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.set_max_width(460.0);
@@ -1599,9 +1695,7 @@ impl App {
             section(ui, "DESTINATION");
             let label = format!("{}  ⏷", short_path(&dlg.dir, 40));
             if theme::secondary_button(ui, true, label).on_hover_text(dlg.dir.display().to_string()).clicked() {
-                if let Some(d) = rfd::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
-                    dlg.dir = d;
-                }
+                choose_dir = true;
             }
 
             section(ui, "FILES");
@@ -1632,7 +1726,12 @@ impl App {
             self.settings.nsp_dir = Some(dlg.dir.clone());
             self.start(ctx, Format::Nsps, vec![(dlg.application_id, Some(dlg.dir))], false);
         } else if !(close || modal.should_close()) {
+            let start_dir = dlg.dir.clone();
             self.nsp_dialog = Some(dlg);
+            if choose_dir {
+                let req = Request::new(Kind::Folder, "Choose where to save the NSPs").start(Some(&start_dir));
+                self.pick(ctx, Pick::NspDir, req);
+            }
         }
     }
 
@@ -1648,6 +1747,7 @@ impl App {
         }
         let mut close = false;
         let mut start = false;
+        let mut choose_dir = false;
         let modal = egui::Modal::new(egui::Id::new("extract")).frame(modal_frame(&p)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.set_max_width(460.0);
@@ -1687,9 +1787,7 @@ impl App {
             section(ui, "DESTINATION");
             let label = format!("{}  ⏷", short_path(&dlg.dir, 40));
             if theme::secondary_button(ui, true, label).on_hover_text(dlg.dir.display().to_string()).clicked() {
-                if let Some(d) = rfd::FileDialog::new().set_directory(&dlg.dir).pick_folder() {
-                    dlg.dir = d;
-                }
+                choose_dir = true;
             }
             let stem = g.extract_stem(dlg.with_dlc);
             let target = dlg.dir.join(&stem);
@@ -1747,7 +1845,12 @@ impl App {
             }
             self.start(ctx, Format::Folder, vec![(dlg.application_id, Some(dlg.dir))], dlg.with_dlc);
         } else if !(close || modal.should_close()) {
+            let start_dir = dlg.dir.clone();
             self.extract_dialog = Some(dlg);
+            if choose_dir {
+                let req = Request::new(Kind::Folder, "Choose where to extract to").start(Some(&start_dir));
+                self.pick(ctx, Pick::ExtractDir, req);
+            }
         }
     }
 }
@@ -2263,13 +2366,14 @@ fn fmt_secs(s: f64) -> String {
     }
 }
 
-/// Opens the system file manager with `p` selected.
+/// Opens the system file manager with `p` selected. Does nothing on Android.
+#[cfg_attr(target_os = "android", allow(unused_variables))]
 fn reveal(p: &Path) {
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg("/select,").arg(p).spawn();
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     if let Some(dir) = p.parent() {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
@@ -2310,8 +2414,14 @@ impl eframe::App for App {
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(18, 12)))
             .show(ui, |ui| self.header(ui));
+        // On Android the gesture bar is drawn over the bottom of the window, so leave room for it.
+        let bottom_inset = if cfg!(target_os = "android") { 12 } else { 0 };
         egui::Panel::bottom("bottom")
-            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(20, 14)))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .inner_margin(egui::Margin { left: 20, right: 20, top: 14, bottom: 14 + bottom_inset }),
+            )
             .show(ui, |ui| self.bottom_bar(ui));
         if self.show_log {
             egui::Panel::bottom("log")
@@ -2339,6 +2449,22 @@ impl eframe::App for App {
         if self.nsp_dialog.is_some() {
             self.nsp_modal(ctx);
         }
+        if let Some(browser) = &mut self.browser {
+            let frame = modal_frame(&theme::palette_for(theme::style(), ctx.theme() == egui::Theme::Dark));
+            if let Some(picked) = browser.show(ctx, frame) {
+                let purpose = browser.purpose();
+                self.browser = None;
+                // The browser may have just been given access to shared storage, where prod.keys can be found
+                // without picking it.
+                if self.keys.is_none() {
+                    self.load_keys();
+                    if self.keys.is_some() {
+                        self.rescan_all(ctx);
+                    }
+                }
+                self.picked(ctx, purpose, picked);
+            }
+        }
 
         if hovering && !self.games.is_empty() {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
@@ -2361,6 +2487,17 @@ impl eframe::App for App {
                 egui::FontId::proportional(14.0),
                 p.text_dim,
             );
+        }
+    }
+
+    /// Android's Back button arrives as the browser Back key. It acts as Escape, which closes the topmost dialog.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        for e in &mut raw_input.events {
+            if let egui::Event::Key { key, .. } = e {
+                if *key == egui::Key::BrowserBack {
+                    *key = egui::Key::Escape;
+                }
+            }
         }
     }
 

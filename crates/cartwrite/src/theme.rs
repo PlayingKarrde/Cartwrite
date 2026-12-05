@@ -293,7 +293,7 @@ fn style_tweaks(s: &mut egui::Style) {
 }
 
 /// Uses the platform UI font when available (Segoe UI on Windows, SF on macOS,
-/// Inter/Noto/DejaVu on Linux), falling back to egui's bundled fonts.
+/// Inter/Noto/DejaVu on Linux, Roboto on Android), falling back to egui's bundled fonts.
 fn install_fonts(ctx: &egui::Context) {
     #[cfg(target_os = "windows")]
     let (regular, bold, extra): (&[&str], &[&str], &[&str]) = (
@@ -304,7 +304,7 @@ fn install_fonts(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     let (regular, bold, extra): (&[&str], &[&str], &[&str]) =
         (&["/System/Library/Fonts/SFNS.ttf", "/Library/Fonts/Arial Unicode.ttf"], &[], &[]);
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     let (regular, bold, extra): (&[&str], &[&str], &[&str]) = (
         &[
             "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
@@ -323,6 +323,14 @@ fn install_fonts(ctx: &egui::Context) {
         &[],
     );
 
+    // Android has no static semibold Roboto, so headings use the regular weight.
+    #[cfg(target_os = "android")]
+    let (regular, bold, extra): (&[&str], &[&str], &[&str]) = (
+        &["/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf"],
+        &[],
+        &["/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf"],
+    );
+
     // CJK fallbacks, one list per script. Han characters are shared between the scripts, so the
     // first font that loads (Japanese) wins for them; Korean and Chinese add what it lacks.
     #[cfg(target_os = "windows")]
@@ -338,7 +346,7 @@ fn install_fonts(ctx: &egui::Context) {
         &["/System/Library/Fonts/AppleSDGothicNeo.ttc"],
         &["/System/Library/Fonts/PingFang.ttc"],
     ];
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     let cjk: &[&[&str]] = &[
         &[
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -352,6 +360,9 @@ fn install_fonts(ctx: &egui::Context) {
             "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         ],
     ];
+
+    #[cfg(target_os = "android")]
+    let cjk: &[&[&str]] = &[&["/system/fonts/NotoSansCJK-Regular.ttc"]];
 
     let load = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
     let mut defs = FontDefinitions::default();

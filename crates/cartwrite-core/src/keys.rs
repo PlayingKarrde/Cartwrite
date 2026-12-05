@@ -9,6 +9,10 @@ use crate::util::parse_hex;
 
 pub const MAX_KEY_GEN: usize = 0x20;
 
+/// Internal shared storage on Android, as apps with "All files access" see it.
+#[cfg(target_os = "android")]
+const ANDROID_SHARED_STORAGE: &str = "/storage/emulated/0";
+
 #[derive(Clone)]
 pub struct Keys {
     pub path: PathBuf,
@@ -45,6 +49,12 @@ impl Keys {
         if let Some(home) = dirs::home_dir() {
             out.push(home.join(".switch").join("prod.keys"));
             out.push(home.join(".switch").join("keys.txt"));
+        }
+        // Folders of shared storage, where Android users keep their files. The app can read them once it has "All
+        // files access".
+        #[cfg(target_os = "android")]
+        for dir in ["switch", "Switch", "Download"] {
+            out.push(Path::new(ANDROID_SHARED_STORAGE).join(dir).join("prod.keys"));
         }
         out
     }

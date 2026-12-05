@@ -61,6 +61,7 @@ Put `prod.keys` in any of these places and Cartwrite will find it:
 - `%USERPROFILE%\.switch\prod.keys` (Windows) or `~/.switch/prod.keys` (Linux, macOS)
 - next to the Cartwrite executable
 - a `Keys` folder next to the executable
+- on Android, the `switch` or `Download` folder of internal storage
 
 You can also pick the file in Settings. The badge in the top right turns green once the keys
 are loaded and shows the newest master key they contain.
@@ -353,6 +354,45 @@ Run the tests with:
 ```
 cargo test --workspace
 ```
+
+### Android (experimental)
+
+Cartwrite also builds for Android, for handhelds and phones. You need the Android NDK (any
+recent version; r21 works too) and Python 3.10 or later.
+
+The app is a work in progress. It needs Android 11 or later, and it picks files with a browser
+of its own, which asks for Android's "All files access" permission the first time it opens. To
+build it as an APK, which also needs the SDK's build-tools and a platform, plus Java for
+signing:
+
+```
+python packaging/build-android.py --app --push
+```
+
+This writes a debug-signed `target/android/Cartwrite-<version>-arm64-v8a.apk`, and `--push`
+installs and starts it on the connected device. Its log goes to `adb logcat -s cartwrite`.
+
+The command-line version works fully:
+
+```
+python packaging/build-android.py
+```
+
+This finds the NDK under your Android SDK, adds Rust's `aarch64-linux-android` target and builds
+`target/aarch64-linux-android/release/cartwrite-cli`. Use `--ndk DIR` to pick an NDK, `--api` to
+change the minimum Android version (default 29, Android 10) and `--push [SERIAL]` to copy it to a
+device connected over adb, as `/data/local/tmp/cartwrite-cli`.
+
+Then run it from `adb shell`, reading and writing shared storage under `/sdcard`. Put
+`prod.keys` next to the binary or pass `--keys`:
+
+```
+adb push prod.keys /data/local/tmp/
+adb shell /data/local/tmp/cartwrite-cli build -o /sdcard/Download /sdcard/Download/game.nsp
+```
+
+It runs in Termux too: copy it into Termux's home folder, run `termux-setup-storage` once so it
+can reach `~/storage/shared`, and put `prod.keys` in `~/.switch`.
 
 ### Project layout
 
