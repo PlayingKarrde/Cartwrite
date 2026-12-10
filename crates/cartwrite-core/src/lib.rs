@@ -24,8 +24,9 @@ pub mod ticket;
 pub mod titledb;
 pub mod util;
 
-#[cfg(test)]
-pub(crate) mod testutil;
+/// Synthetic content for tests, also used by the other crates' tests (feature `testutil`).
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil;
 
 pub use error::{Error, Result};
 pub use keys::Keys;

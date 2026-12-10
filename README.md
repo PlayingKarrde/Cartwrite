@@ -332,6 +332,66 @@ cartwrite-cli nup [-o DIR] [--no-compress] [--keys FILE] <files or folders...>
 
 The exit code is non-zero if any game failed.
 
+## Running as a server (Docker, Unraid)
+
+`cartwrite-server` runs Cartwrite in a container with a web UI. It keeps a library folder up to
+date on its own: put a game, an update or DLC in the ingest folder and it's merged into the
+library.
+
+- **Library format**, set in Settings:
+  - **XCI** (default): one XCI per game with its update and DLC.
+  - **NUP**: one NUP per game, for emulators (experimental, see [Build a NUP](#build-a-nup)). New
+    DLC is added to it as it comes. A new update can't be applied to a game in a NUP, so the
+    Ingest page asks for the base game's NSP or XCI to be put in the ingest folder with it.
+  - **Folder of NSPs**: a folder per game, with the base game, the update and each DLC in an
+    NSP of its own. A newer update only replaces the update's NSP.
+
+  A game is stored in the current format the next time it's updated, or when you click
+  **Rebuild** on it.
+- **Watching.** The ingest folder is checked every 30 seconds. A file is only picked up once it
+  has stopped changing, so downloads and copies still in progress are left alone.
+- **What happens to each game.** The **Ingest** page lists every game found there: an update for
+  a game in the library, a new game, something the library already has (cleared from the ingest
+  folder), or an update or DLC whose base game isn't in the library yet (kept until the base game
+  turns up). With **Apply automatically** off, updates and new games wait there until you apply
+  them.
+- **Safe replacing.** A new file is written as `.part` and renamed once complete. A library file
+  is only replaced when everything in it made it into the new one. Replaced files go to
+  `.cartwrite-trash/<date>/` in the library and are deleted after 14 days (configurable). Files
+  from the ingest folder go to `_processed`.
+- **Convert page.** Browse the folders the container can see, read any NSP, NSZ, XCI, XCZ or NUP, and
+  build an XCI, a NUP or separate NSPs, or extract the game, as in the desktop app.
+- **Keys.** Put `prod.keys` in the config folder, or upload it in Settings.
+
+The image is published as `ghcr.io/playingkarrde/cartwrite-server`: `latest` is the newest
+release, `edge` the newest commit on `main`. Run it:
+
+```
+docker run -d --name cartwrite -p 8080:8080 \
+  -v /mnt/user/appdata/cartwrite:/config \
+  -v /mnt/user/games/switch:/library \
+  -v /mnt/user/downloads/switch:/ingest \
+  ghcr.io/playingkarrde/cartwrite-server:latest
+```
+
+To build the image yourself instead, run `docker build -t cartwrite-server .` in the repository.
+
+Then open `http://<server>:8080`.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `PUID`, `PGID` | `99`, `100` | User and group the files are written as (`nobody:users` on Unraid) |
+| `UMASK` | `002` | Permissions mask for new files |
+| `CARTWRITE_ROOTS` | `/data` if mounted | More folders the Convert page may use, separated by `:` |
+
+On Unraid, copy `packaging/unraid/cartwrite-server.xml` to
+`/boot/config/plugins/dockerMan/templates-user/` on the flash drive. Then add the container
+from **Docker → Add Container** and pick the template. Keep the library and ingest folders on
+the same share if you can, so files are moved rather than copied. Every rebuild needs free space
+for a second copy of the game while it's written.
+
+The web UI has no login. Keep it on your local network or put it behind your reverse proxy.
+
 ## Building from source
 
 You need a recent stable Rust toolchain (https://rustup.rs).
@@ -344,6 +404,8 @@ This produces two programs in `target/release`:
 
 - `cartwrite` (`cartwrite.exe` on Windows): the desktop app
 - `cartwrite-cli`: the command-line version
+- `cartwrite-server`: the server with a web UI (see
+  [Running as a server](#running-as-a-server-docker-unraid))
 
 On Windows the app icon is embedded in the executable. That step uses the Windows SDK's
 resource compiler, which comes with the Visual Studio C++ build tools. Without it the build
@@ -401,6 +463,7 @@ can reach `~/storage/shared`, and put `prod.keys` in `~/.switch`.
 | `crates/cartwrite-core` | Keys, crypto, the NSP/XCI/NCA/NCZ formats, scanning and the XCI writer |
 | `crates/cartwrite` | The desktop app (egui) |
 | `crates/cartwrite-cli` | The command-line version |
+| `crates/cartwrite-server` | The server: library index, ingest watcher, job queue and web UI (`web/index.html`) |
 
 ## Limitations
 

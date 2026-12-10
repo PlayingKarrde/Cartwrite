@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cartwrite</title>
+<style>
+  :root {
+    --bg: #15161b; --panel: #1d1f26; --panel2: #252832; --line: #30343f;
+    --text: #e8e9ee; --dim: #9a9fae; --faint: #6c7180;
+    --accent: #7c6cff; --accent-h: #9184ff; --ok: #3ccf8e; --warn: #f2b84b; --bad: #ff6b6b;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f4f5f8; --panel: #ffffff; --panel2: #eef0f4; --line: #dde0e7;
+      --text: #1b1d24; --dim: #5d6272; --faint: #8b90a0; --accent: #5b4bea; --accent-h: #6e60f0;
+      --ok: #16a36a; --warn: #b7791f; --bad: #d64545;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+  .logo { width: 30px; height: 30px; border-radius: 8px; background: var(--accent); display: grid; place-items: center; color: #fff; font-weight: 700; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .sub { color: var(--dim); font-size: 12px; }
+  nav { display: flex; gap: 4px; margin-left: 12px; flex-wrap: wrap; }
+  nav button { background: none; border: 0; color: var(--dim); padding: 7px 12px; border-radius: 8px; cursor: pointer; font: inherit; }
+  nav button:hover { color: var(--text); background: var(--panel2); }
+  nav button.on { color: var(--text); background: var(--panel2); font-weight: 600; }
+  .count { background: var(--accent); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
+  .spacer { flex: 1; }
+  .badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 10px; border-radius: 20px; background: var(--panel2); color: var(--dim); white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .dot.ok { background: var(--ok); } .dot.bad { background: var(--bad); } .dot.warn { background: var(--warn); }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px; }
+  section { display: none; } section.on { display: block; }
+  .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+  input[type=text], input[type=number], select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font: inherit; }
+  input[type=text]:focus, select:focus, input[type=number]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; font: inherit; white-space: nowrap; }
+  .btn:hover { border-color: var(--faint); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-h); }
+  .btn.small { padding: 3px 9px; font-size: 12px; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 10px; }
+  .game { display: grid; grid-template-columns: 56px 1fr auto; gap: 14px; align-items: center; }
+  .icon { width: 56px; height: 56px; border-radius: 8px; background: var(--panel2); object-fit: cover; display: grid; place-items: center; color: var(--faint); font-size: 20px; }
+  .name { font-weight: 600; font-size: 15px; }
+  .meta { color: var(--dim); font-size: 12px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 5px; }
+  .chip { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: var(--panel2); color: var(--dim); }
+  .chip.accent { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--text); }
+  .chip.ok { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--text); }
+  .chip.warn { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--text); }
+  .chip.bad { background: color-mix(in srgb, var(--bad) 22%, transparent); color: var(--text); }
+  .details { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 10px; margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--faint); font-weight: 500; font-size: 12px; padding: 4px 8px; }
+  td { padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+  td.num { text-align: right; white-space: nowrap; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+  .file { color: var(--dim); word-break: break-all; }
+  .warnline { color: var(--warn); font-size: 12px; margin-top: 4px; }
+  .errline { color: var(--bad); font-size: 12px; margin-top: 4px; }
+  .empty { color: var(--dim); text-align: center; padding: 40px 0; }
+  .bar { height: 6px; background: var(--panel2); border-radius: 3px; overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; background: var(--accent); transition: width .3s; }
+  .row { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  ul.changes { margin: 6px 0 0; padding-left: 18px; }
+  .log { background: var(--bg); border-radius: 8px; padding: 8px 10px; max-height: 220px; overflow: auto; margin-top: 8px; white-space: pre-wrap; }
+  .grid2 { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.3fr); gap: 16px; align-items: start; }
+  @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+  .browser .entry { display: flex; gap: 8px; align-items: center; padding: 5px 4px; border-radius: 6px; }
+  .browser .entry:hover { background: var(--panel2); }
+  .browser .entry a { color: var(--text); text-decoration: none; cursor: pointer; flex: 1; word-break: break-all; }
+  .crumbs { font-size: 12px; color: var(--dim); margin-bottom: 8px; word-break: break-all; }
+  .field { display: grid; grid-template-columns: 240px 1fr; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); align-items: start; }
+  .field:first-of-type { border-top: 0; }
+  .field .help { color: var(--dim); font-size: 12px; margin-top: 3px; }
+  @media (max-width: 700px) { .field { grid-template-columns: 1fr; } }
+  .radio { display: flex; flex-direction: column; gap: 6px; }
+  .radio label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+  h2 { font-size: 15px; margin: 4px 0 12px; }
+  h3 { font-size: 13px; margin: 14px 0 6px; color: var(--dim); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line); padding: 10px 16px; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.3); display: none; z-index: 10; max-width: 90vw; }
+  .toast.bad { border-color: var(--bad); }
+  .lvl-warn { color: var(--warn); } .lvl-error { color: var(--bad); }
+  a.link { color: var(--accent-h); cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">C</div>
+  <div>
+    <h1>Cartwrite</h1>
+    <div class="sub" id="sub">Library server</div>
+  </div>
+  <nav id="nav">
+    <button data-tab="library" class="on">Library</button>
+    <button data-tab="ingest">Ingest <span class="count" id="ingest-count" hidden></span></button>
+    <button data-tab="tools">Convert</button>
+    <button data-tab="activity">Activity <span class="count" id="job-count" hidden></span></button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <div class="spacer"></div>
+  <span class="badge" id="keys-badge"><span class="dot"></span>Keys</span>
+</header>
+
+<main>
+  <section id="tab-library" class="on">
+    <div class="toolbar">
+      <input type="text" id="lib-search" placeholder="Search games" style="flex:1; min-width: 200px">
+      <span class="meta" id="lib-stats"></span>
+      <button class="btn" id="lib-rescan">Rescan</button>
+    </div>
+    <div id="lib-list"></div>
+  </section>
+
+  <section id="tab-ingest">
+    <div id="ingest-proposals"></div>
+    <h3>Files in the ingest folder</h3>
+    <div class="card"><div id="ingest-files"></div></div>
+  </section>
+
+  <section id="tab-tools">
+    <div class="grid2">
+      <div class="card browser">
+        <h2>Choose files</h2>
+        <div class="crumbs" id="br-path"></div>
+        <div id="br-list"></div>
+        <div class="row" style="margin-top: 10px">
+          <span class="meta" id="br-picked">Nothing chosen</span>
+          <button class="btn primary" id="br-inspect" disabled>Read chosen files</button>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <h2>Output</h2>
+          <div class="row" style="gap: 8px">
+            <input type="text" id="out-dir" style="flex: 1; min-width: 200px" placeholder="Folder to write to">
+            <button class="btn small" id="out-here" title="Use the folder open on the left">Use open folder</button>
+          </div>
+          <div class="meta" style="margin-top: 6px">Must be inside one of the folders the server can see. XCI options (firmware patching, FAT32 split) follow Settings.</div>
+        </div>
+        <div id="tools-games"><div class="empty">Choose files or folders on the left and read them to see the games they hold.</div></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-activity">
+    <div class="toolbar"><h2 style="margin:0; flex:1">Jobs</h2><button class="btn small" id="jobs-clear">Clear finished</button></div>
+    <div id="jobs"></div>
+    <h3>Log</h3>
+    <div class="card"><div id="events" class="mono"></div></div>
+  </section>
+
+  <section id="tab-settings">
+    <div class="card">
+      <h2>Library</h2>
+      <div class="field">
+        <div><b>Library format</b><div class="help">How each game is stored. Games are converted to this format the next time they're updated, or when you click Rebuild.</div></div>
+        <div class="radio">
+          <label><input type="radio" name="library_format" value="xci"><span><b>XCI</b> — one file per game with its update and DLC</span></label>
+          <label><input type="radio" name="library_format" value="nup"><span><b>NUP</b> — one file per game for emulators, with the update applied and each DLC. Experimental. New DLC can be added to it, but a new update needs the base game's NSP or XCI again, because an update can't be applied to a game in a NUP.</span></label>
+          <label><input type="radio" name="library_format" value="nsp_folder"><span><b>Folder of NSPs</b> — a folder per game, with the base game, the update and each DLC in its own NSP</span></label>
+        </div>
+      </div>
+      <div class="field">
+        <div><b>Apply automatically</b><div class="help">Otherwise new content waits on the Ingest page until you apply it.</div></div>
+        <label><input type="checkbox" name="auto_apply"> Update the library as soon as new content turns up</label>
+      </div>
+      <div class="field">
+        <div><b>Replaced library files</b></div>
+        <div class="radio">
+          <label><input type="radio" name="old_files" value="trash"><span>Move to <span class="mono">.cartwrite-trash</span> in the library and delete after <input type="number" name="trash_days" min="0" max="365" style="width: 70px"> days</span></label>
+          <label><input type="radio" name="old_files" value="delete"><span>Delete straight away</span></label>
+        </div>
+      </div>
+      <div class="field">
+        <div><b>Ingested files</b><div class="help">Once everything in a file is in the library.</div></div>
+        <div class="radio">
+          <label><input type="radio" name="ingest_done" value="move"><span>Move to <span class="mono">_processed</span> in the ingest folder</span></label>
+          <label><input type="radio" name="ingest_done" value="delete"><span>Delete</span></label>
+        </div>
+      </div>
+      <div class="field">
+        <div><b>Watching</b><div class="help">A file is only picked up once it has stopped changing, so downloads and copies in progress are left alone.</div></div>
+        <div>
+          Check every <input type="number" name="poll_secs" min="5" max="3600" style="width: 80px"> seconds;
+          wait until a file has not changed for <input type="number" name="stable_secs" min="0" max="3600" style="width: 80px"> seconds
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Output</h2>
+      <div class="field">
+        <div><b>Lower required firmware</b><div class="help">Sets the required system version to the first firmware that can decrypt the content, so the game doesn't ask for an update it doesn't need.</div></div>
+        <label><input type="checkbox" name="patch_rsv"> Lower required system version</label>
+      </div>
+      <div class="field">
+        <div><b>Split XCIs for FAT32</b></div>
+        <label><input type="checkbox" name="split_fat32"> Write XCIs over 4 GB as .xc0, .xc1, … parts</label>
+      </div>
+      <div class="field">
+        <div><b>Compress NUPs</b><div class="help">Off, every file is stored as it is: the NUP is bigger, but a program can read any part of a file without unpacking it.</div></div>
+        <label><input type="checkbox" name="nup_compress"> Compress files in NUPs with zstd</label>
+      </div>
+      <div class="field">
+        <div><b>Delta fragments</b><div class="help">Only useful for installing updates over older ones.</div></div>
+        <label><input type="checkbox" name="include_deltas"> Keep delta fragments from updates</label>
+      </div>
+      <div class="row" style="justify-content: flex-end; margin-top: 8px"><button class="btn primary" id="settings-save">Save settings</button></div>
+    </div>
+    <div class="card">
+      <h2>Keys</h2>
+      <div id="keys-info" class="meta"></div>
+      <div class="row" style="margin-top: 10px; justify-content: flex-start">
+        <input type="file" id="keys-file" accept=".keys,.txt">
+        <button class="btn" id="keys-upload">Upload prod.keys</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Folders</h2>
+      <div id="paths-info" class="meta mono"></div>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const size = (b) => { if (!b) return '0 B'; const u = ['B', 'KB', 'MB', 'GB', 'TB']; const i = Math.min(4, Math.floor(Math.log(b) / Math.log(1024))); return (b / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + u[i]; };
+const when = (t) => t ? new Date(t * 1000).toLocaleString() : '';
+const ago = (t) => { if (!t) return ''; const s = Date.now() / 1000 - t; if (s < 60) return 'just now'; if (s < 3600) return Math.floor(s / 60) + ' min ago'; if (s < 86400) return Math.floor(s / 3600) + ' h ago'; return Math.floor(s / 86400) + ' d ago'; };
+
+// Replaces an element's content only when it changed, so polling doesn't eat clicks or reset scroll.
+function setHtml(el, html) { if (el._html !== html) { el._html = html; el.innerHTML = html; } }
+
+let status = null, libRev = -1, library = { games: [], errors: [] };
+const open = new Set();
+
+function toast(msg, bad) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (bad ? ' bad' : ''); t.style.display = 'block';
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = 'none', 4000);
+}
+
+async function api(method, url, body, raw) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    if (raw) { opts.body = body; } else { opts.body = JSON.stringify(body); opts.headers['Content-Type'] = 'application/json'; }
+  }
+  const r = await fetch(url, opts);
+  const text = await r.text();
+  if (!r.ok) throw new Error(text || r.statusText);
+  return text ? JSON.parse(text) : null;
+}
+const act = (fn) => async (...a) => { try { await fn(...a); await poll(); } catch (e) { toast(e.message, true); } };
+
+// ---------------------------------------------------------------- tabs
+document.querySelectorAll('#nav button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+function showTab(name) {
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  document.querySelectorAll('main section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + name));
+  location.hash = name;
+  if (name === 'tools' && !browser.loaded) browse(null);
+}
+
+// ---------------------------------------------------------------- polling
+async function poll() {
+  try { status = await api('GET', '/api/status'); } catch (e) { $('#sub').textContent = 'Can’t reach the server'; return; }
+  $('#sub').textContent = 'Library server ' + status.version;
+  renderKeys(); renderIngest(); renderJobs();
+  if (!settingsLoaded) loadSettings();
+  if (status.library.rev !== libRev) {
+    libRev = status.library.rev;
+    library = await api('GET', '/api/library');
+    renderLibrary();
+  }
+  $('#lib-stats').textContent = status.library.scanning ? 'Reading library…'
+    : `${status.library.games} games · read ${ago(status.library.scanned_at)}` + (status.library.errors ? ` · ${status.library.errors} unreadable files` : '');
+}
+setInterval(poll, 1500);
+
+function renderKeys() {
+  const b = $('#keys-badge'), k = status.keys;
+  b.innerHTML = status.keys_loaded ? '<span class="dot ok"></span>Keys loaded' : '<span class="dot bad"></span>No keys';
+  b.title = k.error || k.path || '';
+  $('#keys-info').innerHTML = status.keys_loaded ? `Loaded from <span class="mono">${esc(k.path)}</span>` : `<span class="errline">${esc(k.error)}</span>`;
+  const p = status.paths;
+  $('#paths-info').innerHTML = `Config: ${esc(p.config)}<br>Library: ${esc(p.library)}<br>Ingest: ${esc(p.ingest)}<br>Browsable: ${p.roots.map(esc).join(', ')}`;
+}
+
+// ---------------------------------------------------------------- library
+$('#lib-search').oninput = renderLibrary;
+$('#lib-rescan').onclick = act(() => api('POST', '/api/library/rescan'));
+
+function titleChips(g) {
+  const kinds = g.titles.map(t => t.kind);
+  const c = [];
+  const base = g.titles.find(t => t.kind === 'Base');
+  const upd = g.titles.find(t => t.kind === 'Update');
+  c.push(base ? `<span class="chip ok">Base</span>` : `<span class="chip bad">No base game</span>`);
+  if (upd) c.push(`<span class="chip accent">Update ${esc(upd.version_label)}</span>`);
+  const dlc = kinds.filter(k => k === 'DLC').length;
+  if (dlc) c.push(`<span class="chip">${dlc} DLC</span>`);
+  if (g.warnings.length) c.push(`<span class="chip warn">${g.warnings.length} warning${g.warnings.length > 1 ? 's' : ''}</span>`);
+  return c.join('');
+}
+
+function titleTable(titles, pick) {
+  return `<table><tr>${pick ? '<th></th>' : ''}<th>Type</th><th>Title ID</th><th>Version</th><th class="num">Size</th><th>File</th></tr>` +
+    titles.map(t => `<tr>${pick ? `<td><input type="checkbox" data-pick="${pick}" value="${t.title_id}" checked></td>` : ''}
+      <td>${esc(t.kind)}</td><td class="mono">${t.title_id}</td><td>${esc(t.version_label)}</td>
+      <td class="num">${size(t.size)}</td><td class="file" title="${esc(t.file)}">${esc(pick ? t.file.split('/').pop() : t.file)}</td></tr>`).join('') + '</table>';
+}
+
+function iconHtml(g) {
+  return g.has_icon ? `<img class="icon" loading="lazy" src="/api/icon/${g.id}.jpg?r=${libRev}" alt="">` : `<div class="icon">🎮</div>`;
+}
+
+function renderLibrary() {
+  const q = $('#lib-search').value.toLowerCase();
+  const games = library.games.filter(g => !q || g.name.toLowerCase().includes(q) || g.id.toLowerCase().includes(q) || g.publisher.toLowerCase().includes(q));
+  const busy = new Set((status?.jobs || []).filter(j => j.status === 'queued' || j.status === 'running').map(j => j.label));
+  let html = games.map(g => `
+    <div class="card game">
+      ${iconHtml(g)}
+      <div>
+        <div class="name">${esc(g.name)}</div>
+        <div class="meta">${[esc(g.publisher), g.display_version ? 'v' + esc(g.display_version) : '', `<span class="mono">${g.id}</span>`, size(g.size)].filter(Boolean).join(' · ')}</div>
+        <div class="chips">${titleChips(g)}</div>
+      </div>
+      <div class="actions">
+        <button class="btn small" data-toggle="${g.id}">${open.has(g.id) ? 'Hide' : 'Contents'}</button>
+        <button class="btn small" data-rebuild="${g.id}" title="Write this game again in the library format">Rebuild</button>
+      </div>
+      ${open.has(g.id) ? `<div class="details">
+        ${titleTable(g.titles)}
+        ${g.superseded.length ? `<h3>Older copies (left out)</h3>${titleTable(g.superseded)}` : ''}
+        <h3>Files</h3>${g.files.map(f => `<div class="file mono">${esc(f)}</div>`).join('')}
+        ${g.warnings.map(w => `<div class="warnline">⚠ ${esc(w)}</div>`).join('')}
+      </div>` : ''}
+    </div>`).join('');
+  if (!games.length) html = `<div class="empty">${library.games.length ? 'No games match.' : status && !status.keys_loaded ? 'Add your prod.keys in Settings to read the library.' : 'No games in the library yet. Put games in the ingest folder, or in the library folder and click Rescan.'}</div>`;
+  if (library.errors.length) html += `<h3>Files that couldn't be read</h3><div class="card">${library.errors.map(e => `<div class="file mono">${esc(e.file)}</div><div class="errline">${esc(e.error)}</div>`).join('')}</div>`;
+  $('#lib-list').innerHTML = html;
+}
+
+$('#lib-list').onclick = act(async (e) => {
+  const t = e.target.closest('button'); if (!t) return;
+  if (t.dataset.toggle) { open.has(t.dataset.toggle) ? open.delete(t.dataset.toggle) : open.add(t.dataset.toggle); renderLibrary(); }
+  if (t.dataset.rebuild) { await api('POST', `/api/games/${t.dataset.rebuild}/rebuild`); toast('Queued. See Activity.'); }
+});
+
+// ---------------------------------------------------------------- ingest
+const KIND = {
+  update: ['accent', 'Update'], new: ['ok', 'New game'], already_have: ['', 'Already in library'], needs_base: ['warn', 'Waiting for base game'],
+  blocked: ['bad', 'Can’t apply'],
+};
+function renderIngest() {
+  const ing = status.ingest, auto = status.settings.auto_apply;
+  const jobs = Object.fromEntries(status.jobs.map(j => [j.id, j]));
+  const actionable = ing.proposals.filter(p => !p.dismissed && (p.kind === 'update' || p.kind === 'new') && !p.job);
+  const c = $('#ingest-count'); c.hidden = !actionable.length; c.textContent = actionable.length;
+  let html = ing.proposals.map(p => {
+    const [cls, label] = KIND[p.kind]; const job = p.job && jobs[p.job];
+    let buttons = '';
+    if (job) buttons = `<span class="chip accent">${job.status === 'running' ? 'Applying ' + (job.total ? Math.floor(job.done * 100 / job.total) + '%' : '…') : 'Queued'}</span>`;
+    else if (p.dismissed) buttons = `<span class="chip">Ignored</span><button class="btn small" data-p="undismiss" data-id="${p.application_id}">Undo</button>`;
+    else if (p.kind === 'update' || p.kind === 'new') buttons = `<button class="btn small primary" data-p="apply" data-id="${p.application_id}">Apply</button><button class="btn small" data-p="dismiss" data-id="${p.application_id}">Ignore</button>`;
+    else if (p.kind === 'already_have') buttons = `<button class="btn small" data-p="clear" data-id="${p.application_id}">Clear from ingest</button>`;
+    return `<div class="card">
+      <div class="row"><div><span class="name">${esc(p.name)}</span> <span class="chip ${cls}">${label}</span> <span class="meta mono">${p.application_id}</span></div>
+      <div class="actions">${buttons}</div></div>
+      ${p.changes.length ? `<ul class="changes">${p.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
+      ${p.kind === 'needs_base' ? `<div class="meta">The library has no base game for this yet. It's applied once the base game turns up.</div>` : ''}
+      ${p.note ? `<div class="warnline">${esc(p.note)}</div>` : ''}
+      <div class="meta" style="margin-top:6px">${p.files.map(esc).join('<br>')}</div>
+    </div>`;
+  }).join('');
+  if (!ing.proposals.length) html = `<div class="empty">Nothing waiting. Put games, updates or DLC in <span class="mono">${esc(status.paths.ingest)}</span>${auto ? ' and they\'re added to the library automatically.' : ' and apply them here.'}</div>`;
+  setHtml($('#ingest-proposals'), html);
+  setHtml($('#ingest-files'), ing.files.length ? `<table><tr><th>File</th><th class="num">Size</th><th>State</th></tr>` + ing.files.map(f => `<tr>
+    <td class="file">${esc(f.file)}${f.error ? `<div class="errline">${esc(f.error)}</div>` : ''}</td><td class="num">${size(f.size)}</td>
+    <td>${f.state === 'waiting' ? (status.keys_loaded ? 'Waiting for it to finish copying' : 'Waiting for keys') : f.state === 'read' ? 'Read' : '<span class="lvl-error">Unreadable</span>'}</td></tr>`).join('') + '</table>'
+    : '<div class="meta">Empty.</div>');
+}
+$('#ingest-proposals').onclick = act(async (e) => {
+  const b = e.target.closest('button[data-p]'); if (!b) return;
+  b.disabled = true;
+  await api('POST', `/api/proposals/${b.dataset.id}/${b.dataset.p}`);
+});
+
+// ---------------------------------------------------------------- tools
+const browser = { path: null, loaded: false, picked: new Set(), inspected: [] };
+async function browse(path) {
+  try {
+    const r = await api('GET', '/api/browse' + (path ? '?path=' + encodeURIComponent(path) : ''));
+    browser.path = r.path; browser.loaded = true;
+    $('#br-path').innerHTML = r.path ? `<a class="link" data-go="">Folders</a> / ${esc(r.path)}` : 'Folders the server can see';
+    let html = r.parent ? `<div class="entry">📁 <a data-go="${esc(r.parent)}">..</a></div>` : '';
+    html += r.entries.map(e => `<div class="entry">
+      <input type="checkbox" data-pick-path="${esc(e.path)}" ${browser.picked.has(e.path) ? 'checked' : ''}>
+      ${e.dir ? '📁' : '💾'} <a ${e.dir ? `data-go="${esc(e.path)}"` : ''}>${esc(e.name)}</a>
+      ${e.dir ? '' : `<span class="meta">${size(e.size)}</span>`}</div>`).join('');
+    if (!r.entries.length) html += '<div class="meta">No folders or Switch files here.</div>';
+    $('#br-list').innerHTML = html;
+    if (r.path && !$('#out-dir').value) $('#out-dir').value = r.path;
+  } catch (e) { toast(e.message, true); }
+}
+$('#br-path').onclick = (e) => { const a = e.target.closest('[data-go]'); if (a) browse(a.dataset.go || null); };
+$('#br-list').onclick = (e) => {
+  const a = e.target.closest('[data-go]'); if (a) return browse(a.dataset.go);
+  const c = e.target.closest('[data-pick-path]');
+  if (c) { c.checked ? browser.picked.add(c.dataset.pickPath) : browser.picked.delete(c.dataset.pickPath); updatePicked(); }
+};
+function updatePicked() {
+  const n = browser.picked.size;
+  $('#br-picked').textContent = n ? `${n} chosen` : 'Nothing chosen';
+  $('#br-inspect').disabled = !n;
+}
+$('#out-here').onclick = () => { if (browser.path) $('#out-dir').value = browser.path; };
+$('#br-inspect').onclick = async () => {
+  $('#tools-games').innerHTML = '<div class="empty">Reading…</div>';
+  try {
+    const r = await api('POST', '/api/inspect', { paths: [...browser.picked] });
+    browser.inspected = r.games;
+    let html = r.games.map(g => { const nup = g.titles.some(t => t.from_nup); const noNca = nup ? 'disabled title="A NUP can’t be turned into an XCI or NSPs"' : ''; return `<div class="card game" data-game="${g.id}">
+      <div class="icon">🎮</div>
+      <div><div class="name">${esc(g.name)}</div><div class="meta">${[esc(g.publisher), `<span class="mono">${g.id}</span>`].filter(Boolean).join(' · ')}</div><div class="chips">${titleChips(g)}</div></div>
+      <div></div>
+      <div class="details">
+        ${titleTable(g.titles, g.id)}
+        ${g.superseded.length ? `<div class="meta" style="margin-top:6px">${g.superseded.length} older cop${g.superseded.length > 1 ? 'ies' : 'y'} left out.</div>` : ''}
+        ${g.warnings.map(w => `<div class="warnline">⚠ ${esc(w)}</div>`).join('')}
+        <div class="actions" style="margin-top: 10px; justify-content: flex-start">
+          <button class="btn small primary" data-job="xci" ${noNca}>Build XCI</button>
+          <button class="btn small ${nup ? 'primary' : ''}" data-job="nup">Build NUP</button>
+          <button class="btn small" data-job="nsps" ${noNca}>Separate NSPs</button>
+          <button class="btn small" data-job="extract" ${g.titles.some(t => t.kind === 'Base') ? '' : 'disabled title="Needs a base game"'}>Extract</button>
+          <label class="meta" style="display:flex; gap:4px; align-items:center"><input type="checkbox" data-dlc> with DLC</label>
+        </div>
+      </div></div>`; }).join('');
+    if (!r.games.length) html = '<div class="empty">No games found in the chosen files.</div>';
+    if (r.errors.length) html += `<div class="card">${r.errors.map(e => `<div class="file mono">${esc(e.file)}</div><div class="errline">${esc(e.error)}</div>`).join('')}</div>`;
+    $('#tools-games').innerHTML = html;
+  } catch (e) { $('#tools-games').innerHTML = ''; toast(e.message, true); }
+};
+$('#tools-games').onclick = act(async (e) => {
+  const b = e.target.closest('button[data-job]'); if (!b) return;
+  const card = b.closest('[data-game]'); const id = card.dataset.game;
+  const ids = [...card.querySelectorAll(`[data-pick="${id}"]`)].filter(c => c.checked).map(c => c.value);
+  if (!ids.length) throw new Error('Tick at least one title.');
+  const out_dir = $('#out-dir').value.trim();
+  if (!out_dir) throw new Error('Choose an output folder.');
+  await api('POST', '/api/jobs', { action: b.dataset.job, paths: [...browser.picked], application_id: id, title_ids: ids, out_dir, with_dlc: card.querySelector('[data-dlc]').checked });
+  toast('Queued. See Activity.');
+});
+
+// ---------------------------------------------------------------- activity
+const openLogs = new Set();
+function renderJobs() {
+  const active = status.jobs.filter(j => j.status === 'queued' || j.status === 'running');
+  const c = $('#job-count'); c.hidden = !active.length; c.textContent = active.length;
+  const jobs = [...status.jobs].reverse();
+  const cls = { queued: '', running: 'accent', done: 'ok', failed: 'bad', cancelled: 'warn' };
+  setHtml($('#jobs'), jobs.length ? jobs.map(j => {
+    const pct = j.total ? Math.floor(j.done * 100 / j.total) : 0;
+    return `<div class="card">
+      <div class="row"><div><span class="name">${esc(j.label)}</span> <span class="chip ${cls[j.status]}">${j.status}</span>
+        <span class="meta">${j.finished ? when(j.finished) : j.started ? 'started ' + ago(j.started) : ''}</span></div>
+      <div class="actions">
+        ${j.status === 'running' || j.status === 'queued' ? `<button class="btn small" data-cancel="${j.id}">Cancel</button>` : ''}
+        <button class="btn small" data-log="${j.id}">${openLogs.has(j.id) ? 'Hide log' : 'Log'}</button></div></div>
+      ${j.status === 'running' ? `<div class="bar"><div style="width:${pct}%"></div></div><div class="meta">${pct}% · ${size(j.done)} of ${size(j.total)}</div>` : ''}
+      ${j.error ? `<div class="errline">${esc(j.error)}</div>` : ''}
+      ${j.outputs.length ? `<div class="meta" style="margin-top:6px">${j.outputs.map(o => '→ ' + esc(o)).join('<br>')}</div>` : ''}
+      ${openLogs.has(j.id) ? `<div class="log mono">${j.log.map(esc).join('\n') || 'Nothing logged yet.'}</div>` : ''}
+    </div>`;
+  }).join('') : '<div class="empty">No jobs yet.</div>');
+  const ev = [...status.events].reverse();
+  setHtml($('#events'), ev.map(e => `<div class="lvl-${e.level}">${new Date(e.time * 1000).toLocaleTimeString()}  ${esc(e.message)}</div>`).join('') || 'Nothing yet.');
+}
+$('#jobs').onclick = act(async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.cancel) await api('POST', `/api/jobs/${b.dataset.cancel}/cancel`);
+  if (b.dataset.log) { const id = +b.dataset.log; openLogs.has(id) ? openLogs.delete(id) : openLogs.add(id); renderJobs(); }
+});
+$('#jobs-clear').onclick = act(() => api('POST', '/api/jobs/clear'));
+
+// ---------------------------------------------------------------- settings
+let settingsLoaded = false;
+const form = () => $('#tab-settings');
+function loadSettings() {
+  const s = status.settings;
+  for (const el of form().querySelectorAll('input[name]')) {
+    if (el.type === 'radio') el.checked = s[el.name] === el.value;
+    else if (el.type === 'checkbox') el.checked = !!s[el.name];
+    else el.value = s[el.name];
+  }
+  settingsLoaded = true;
+}
+$('#settings-save').onclick = act(async () => {
+  const s = { ...status.settings };
+  for (const el of form().querySelectorAll('input[name]')) {
+    if (el.type === 'radio') { if (el.checked) s[el.name] = el.value; }
+    else if (el.type === 'checkbox') s[el.name] = el.checked;
+    else s[el.name] = Number(el.value);
+  }
+  await api('PUT', '/api/settings', s);
+  settingsLoaded = false;
+  toast('Settings saved.');
+});
+$('#keys-upload').onclick = act(async () => {
+  const f = $('#keys-file').files[0];
+  if (!f) throw new Error('Choose your prod.keys file first.');
+  await api('PUT', '/api/keys', await f.text(), true);
+  toast('Keys loaded.');
+});
+
+showTab(location.hash.slice(1) || 'library');
+poll();
+</script>
+</body>
+</html>

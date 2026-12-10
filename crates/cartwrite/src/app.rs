@@ -900,25 +900,14 @@ impl App {
     /// end up in the new XCI (or be an older version of one that does), they must not hold
     /// other games, and nothing in them may have been skipped while reading.
     fn deletable_sources(&self, g: &GameView) -> Vec<PathBuf> {
-        let chosen = g.chosen();
-        let carried_over = |o: &Title| chosen.iter().any(|c| c.title_id == o.title_id && c.version >= o.version);
-        let mut out: Vec<PathBuf> = Vec::new();
-        let srcs = g.game.titles.iter().chain(&g.game.superseded).filter(|t| t.source_kind == ContainerKind::Xci);
-        for t in srcs {
-            let p = t.source.as_ref();
-            if out.contains(p) {
-                continue;
-            }
-            let safe = self
-                .titles
-                .iter()
-                .filter(|o| o.source.as_ref() == p)
-                .all(|o| o.application_id == g.game.application_id && o.source_complete && carried_over(o));
-            if safe {
-                out.push(p.clone());
-            }
-        }
-        out
+        let xcis = g
+            .game
+            .titles
+            .iter()
+            .chain(&g.game.superseded)
+            .filter(|t| t.source_kind == ContainerKind::Xci)
+            .map(|t| t.source.as_ref());
+        cartwrite_core::plan::removable_sources(&self.titles, g.game.application_id, &g.chosen(), xcis)
     }
 
     // ---------------------------------------------------------------- UI

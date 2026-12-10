@@ -97,6 +97,35 @@ pub fn sanitize(s: &str) -> String {
     out.trim_end_matches(['.', ' ']).to_string()
 }
 
+/// Source files that are safe to remove once `chosen` has been written to a new file for the game
+/// `application_id`: every title a file holds must end up in the new file (or be an older version
+/// of one that does), the file must not hold other games, and nothing in it may have been skipped
+/// while reading. `all` is every title read so far, from every file. `candidates` are the files to
+/// consider, usually the sources of the game's titles.
+pub fn removable_sources<'a>(
+    all: impl IntoIterator<Item = &'a Title> + Clone,
+    application_id: u64,
+    chosen: &[&Title],
+    candidates: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let carried_over = |o: &Title| chosen.iter().any(|c| c.title_id == o.title_id && c.version >= o.version);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in candidates {
+        if out.contains(p) {
+            continue;
+        }
+        let safe = all
+            .clone()
+            .into_iter()
+            .filter(|o| o.source.as_ref() == p)
+            .all(|o| o.application_id == application_id && o.source_complete && carried_over(o));
+        if safe {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 /// Groups titles by base application ID, keeping only the newest version of each title ID.
 pub fn group(titles: Vec<Title>) -> Vec<Game> {
     let mut by_app: BTreeMap<u64, Vec<Title>> = BTreeMap::new();

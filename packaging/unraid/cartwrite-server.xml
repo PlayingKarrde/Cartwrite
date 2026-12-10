@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>cartwrite-server</Name>
+  <Repository>ghcr.io/playingkarrde/cartwrite-server:latest</Repository>
+  <Registry>https://github.com/PlayingKarrde/Cartwrite/pkgs/container/cartwrite-server</Registry>
+  <Project>https://github.com/PlayingKarrde/Cartwrite</Project>
+  <Support>https://github.com/PlayingKarrde/Cartwrite/issues</Support>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Overview>Keeps a library of Nintendo Switch games up to date. Base games, updates and DLC put in the ingest folder are merged into the library as one XCI per game, one NUP per game, or a folder of NSPs per game. The web UI also converts files to XCI, NUP or separate NSPs, and extracts games. Needs a prod.keys file dumped from your own console.</Overview>
+  <Category>Tools: MediaApp:Other</Category>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <Icon></Icon>
+  <ExtraParams></ExtraParams>
+  <Config Name="Web UI port" Target="8080" Default="8080" Mode="tcp" Description="Port for the web UI" Type="Port" Display="always" Required="true" Mask="false">8080</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/cartwrite" Mode="rw" Description="Settings and prod.keys" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/cartwrite</Config>
+  <Config Name="Library" Target="/library" Default="" Mode="rw" Description="Your Switch games folder. Keep it on the same share as the ingest folder if you can, so files are moved rather than copied." Type="Path" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="Ingest" Target="/ingest" Default="" Mode="rw" Description="Folder watched for new games, updates and DLC" Type="Path" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="Extra folder" Target="/data" Default="" Mode="rw" Description="Optional: another folder the Convert page may read from and write to" Type="Path" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User the files are written as" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group the files are written as" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="002" Mode="" Description="Permissions mask for new files" Type="Variable" Display="advanced" Required="false" Mask="false">002</Config>
+</Container>
