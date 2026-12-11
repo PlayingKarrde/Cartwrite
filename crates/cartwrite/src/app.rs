@@ -9,7 +9,7 @@ use cartwrite_core::build::{BuildOptions, Progress};
 use cartwrite_core::container::ContainerKind;
 use cartwrite_core::extract::{dlc_path, ExtractOptions};
 use cartwrite_core::nup::NupOptions;
-use cartwrite_core::plan::{group, output_stem, Game};
+use cartwrite_core::plan::{group, output_stem, several_versions, Game, Selection, Version};
 use cartwrite_core::regions::{self, Region, RegionDb};
 use cartwrite_core::rsv::format_rsv;
 use cartwrite_core::scan::{Title, TitleKind, EXTENSIONS};
@@ -175,8 +175,8 @@ enum Status {
 struct GameView {
     game: Game,
     selected: bool,
-    /// Title IDs the user unticked.
-    excluded: HashSet<u64>,
+    /// Which versions the user ticked or unticked under Contents.
+    selection: Selection,
     status: Status,
     icon: Option<egui::load::Bytes>,
     /// What this card makes, when changed from the default at the bottom.
@@ -226,6 +226,9 @@ impl GameView {
                     .then_some("Needs the base game")
             }
             _ if f.needs_base() && !self.has_base() => Some("Needs the base game"),
+            Format::Nup | Format::Folder if several_versions(&chosen).is_some() => {
+                Some("A NUP or folder holds one version of each title. Untick all but one under Contents")
+            }
             _ => None,
         }
     }
@@ -246,7 +249,7 @@ impl GameView {
     }
 
     fn chosen(&self) -> Vec<&Title> {
-        self.game.titles.iter().filter(|t| !self.excluded.contains(&t.title_id)).collect()
+        self.selection.chosen(&self.game)
     }
 
     fn file_stem(&self) -> String {
@@ -646,10 +649,13 @@ impl App {
             .map(|game| {
                 let icon = game.icon.as_ref().map(|v| egui::load::Bytes::from(v.as_slice().to_vec()));
                 match old.remove(&game.application_id) {
-                    Some(prev) => GameView {
+                    Some(mut prev) => GameView {
+                        selection: {
+                            prev.selection.retain_present(&game);
+                            prev.selection
+                        },
                         game,
                         selected: prev.selected,
-                        excluded: prev.excluded,
                         status: if matches!(prev.status, Status::Done(..) | Status::Failed(_)) {
                             Status::Ready
                         } else {
@@ -666,7 +672,7 @@ impl App {
                         GameView {
                             game,
                             selected: !mismatched,
-                            excluded: HashSet::new(),
+                            selection: Selection::default(),
                             status: Status::Ready,
                             icon,
                             format: None,
@@ -2022,7 +2028,8 @@ fn game_card(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let chosen = g.chosen();
                     let base = chosen.iter().any(|t| t.kind == TitleKind::Base);
-                    let upd = chosen.iter().find(|t| t.kind == TitleKind::Update);
+                    let upd = chosen.iter().filter(|t| t.kind == TitleKind::Update).max_by_key(|t| t.version);
+                    let more_upd = chosen.iter().filter(|t| t.kind == TitleKind::Update).count().saturating_sub(1);
                     let dlc = chosen.iter().filter(|t| matches!(t.kind, TitleKind::Dlc | TitleKind::DlcUpdate)).count();
                     if base {
                         theme::pill(ui, "Base", p.ok);
@@ -2030,15 +2037,17 @@ fn game_card(
                         theme::pill(ui, "No base", p.warn);
                     }
                     if let Some(u) = upd {
-                        theme::pill(ui, format!("Update {}", u.version_label()), p.info)
+                        let more = if more_upd > 0 { format!(" +{more_upd} older") } else { String::new() };
+                        theme::pill(ui, format!("Update {}{more}", u.version_label()), p.info)
                             .on_hover_text(format!("Internal version {}", u.version));
                     }
                     if dlc > 0 {
                         theme::pill(ui, format!("{dlc} DLC"), p.dlc);
                     }
-                    if !g.game.superseded.is_empty() {
-                        theme::pill(ui, format!("{} left out", g.game.superseded.len()), p.text_dim)
-                            .on_hover_text("Older versions or duplicates that won't be included");
+                    let left_out = g.game.titles.len() + g.game.superseded.len() - chosen.len();
+                    if left_out > 0 {
+                        theme::pill(ui, format!("{left_out} left out"), p.text_dim)
+                            .on_hover_text("Older versions, duplicates or titles you unticked. Change this under Contents");
                     }
                     let size: u64 = chosen.iter().map(|t| t.size(deltas)).sum();
                     ui.add_space(4.0);
@@ -2146,22 +2155,26 @@ fn game_card(
                 |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    for t in &g.game.titles {
-                        let mut on = !g.excluded.contains(&t.title_id);
-                        let changed = content_row(ui, &p, t, deltas, None, !on, |ui| {
-                            check_circle(ui, &mut on, !busy, 18.0).changed()
+                    // Newest version of each title first, then its older versions, which can be
+                    // ticked to bundle them in or to use one instead of the newest.
+                    let mut toggled = None;
+                    for (t, v) in g.game.versions() {
+                        let mut on = g.selection.is_on(v, t);
+                        let note = match v {
+                            Version::Newest => None,
+                            Version::Older => Some("older"),
+                            Version::Duplicate => Some("duplicate"),
+                        };
+                        let changed = content_row(ui, &p, t, deltas, note, !on, |ui| match v {
+                            Version::Duplicate => false,
+                            _ => check_circle(ui, &mut on, !busy, 18.0).changed(),
                         });
                         if changed {
-                            if on {
-                                g.excluded.remove(&t.title_id);
-                            } else {
-                                g.excluded.insert(t.title_id);
-                            }
+                            toggled = Some((t.clone(), v, on));
                         }
                     }
-                    for t in &g.game.superseded {
-                        let dup = g.game.titles.iter().any(|k| k.title_id == t.title_id && k.version == t.version);
-                        content_row(ui, &p, t, deltas, Some(if dup { "duplicate" } else { "older" }), true, |_| false);
+                    if let Some((t, v, on)) = toggled {
+                        g.selection.set(v, &t, on);
                     }
                 },
             );
@@ -2256,7 +2269,7 @@ fn content_row(
     faded: bool,
     lead: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> bool {
-    let strike = note.is_some();
+    let strike = note.is_some() && faded;
     let text_c = if faded { p.text_faint } else { p.text };
     let dim_c = if faded { p.text_faint } else { p.text_dim };
     let rt = |s: String, c: Color32| {

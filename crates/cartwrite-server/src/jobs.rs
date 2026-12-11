@@ -13,7 +13,9 @@ use cartwrite_core::build::{build_nsp, build_xci, BuildOptions, Progress};
 use cartwrite_core::container::ContainerKind;
 use cartwrite_core::extract::{extract_game, ExtractOptions};
 use cartwrite_core::nup::{build_nup, NupOptions};
-use cartwrite_core::plan::{group, output_stem, removable_sources, sanitize, title_stem, Game};
+use cartwrite_core::plan::{
+    group, key, output_stem, removable_sources, sanitize, several_versions, title_stem, Game, Selection, TitleKey, Version,
+};
 use cartwrite_core::scan::{collect_files, Title, TitleKind};
 use cartwrite_core::{Error, Keys};
 use serde::{Deserialize, Serialize};
@@ -38,8 +40,9 @@ pub enum OutFormat {
 pub enum JobKind {
     /// Brings a library game up to date and stores it in the library format.
     Apply { application_id: u64 },
-    Build { inputs: Vec<PathBuf>, application_id: u64, title_ids: Option<Vec<u64>>, format: OutFormat, out_dir: PathBuf },
-    Extract { inputs: Vec<PathBuf>, application_id: u64, title_ids: Option<Vec<u64>>, with_dlc: bool, out_dir: PathBuf },
+    /// `picks` are the versions to use, by title ID and version: the newest of each when not given.
+    Build { inputs: Vec<PathBuf>, application_id: u64, picks: Option<Vec<TitleKey>>, format: OutFormat, out_dir: PathBuf },
+    Extract { inputs: Vec<PathBuf>, application_id: u64, picks: Option<Vec<TitleKey>>, with_dlc: bool, out_dir: PathBuf },
 }
 
 impl JobKind {
@@ -257,9 +260,12 @@ fn run(app: &App, id: u64, kind: &JobKind, cancel: &AtomicBool) -> Result<Vec<St
     let keys = app.keys().ok_or("no keys loaded")?;
     match kind {
         JobKind::Apply { application_id } => apply(app, id, &keys, *application_id, cancel),
-        JobKind::Build { inputs, application_id, title_ids, format, out_dir } => {
+        JobKind::Build { inputs, application_id, picks, format, out_dir } => {
             let game = read_game(app, &keys, inputs, *application_id)?;
-            let chosen = pick(&game, title_ids.as_deref());
+            let chosen = pick(&game, picks.as_deref())?;
+            if *format == OutFormat::Nup {
+                several_versions(&chosen).map_or(Ok(()), Err)?;
+            }
             let opts = build_options(app, *format == OutFormat::Xci);
             let mut progress = Reporter::new(app, id);
             let written = match format {
@@ -276,9 +282,10 @@ fn run(app: &App, id: u64, kind: &JobKind, cancel: &AtomicBool) -> Result<Vec<St
             };
             Ok(written.iter().map(|p| p.display().to_string()).collect())
         }
-        JobKind::Extract { inputs, application_id, title_ids, with_dlc, out_dir } => {
+        JobKind::Extract { inputs, application_id, picks, with_dlc, out_dir } => {
             let game = read_game(app, &keys, inputs, *application_id)?;
-            let chosen = pick(&game, title_ids.as_deref());
+            let chosen = pick(&game, picks.as_deref())?;
+            several_versions(&chosen).map_or(Ok(()), Err)?;
             // Name the folder after what's extracted: DLC only when asked for.
             let named: Vec<&Title> = chosen
                 .iter()
@@ -306,8 +313,21 @@ fn read_game(app: &App, keys: &Keys, inputs: &[PathBuf], application_id: u64) ->
         .ok_or_else(|| format!("{application_id:016X} isn't in the chosen files"))
 }
 
-fn pick<'a>(game: &'a Game, title_ids: Option<&[u64]>) -> Vec<&'a Title> {
-    game.titles.iter().filter(|t| title_ids.is_none_or(|ids| ids.contains(&t.title_id))).collect()
+/// The versions of `game`'s titles named in `picks`, or the newest of each.
+fn pick<'a>(game: &'a Game, picks: Option<&[TitleKey]>) -> Result<Vec<&'a Title>, String> {
+    let chosen: Vec<&Title> = match picks {
+        None => Selection::default().chosen(game),
+        Some(p) => game
+            .versions()
+            .into_iter()
+            .filter(|(t, v)| *v != Version::Duplicate && p.contains(&key(t)))
+            .map(|(t, _)| t)
+            .collect(),
+    };
+    if chosen.is_empty() {
+        return Err("none of the chosen titles are in these files".into());
+    }
+    Ok(chosen)
 }
 
 fn nup_options(app: &App) -> NupOptions {
@@ -374,7 +394,22 @@ fn apply(app: &App, id: u64, keys: &Keys, application_id: u64, cancel: &AtomicBo
     for c in &a.changes {
         app.jobs.log(id, c.clone());
     }
-    let chosen: Vec<&Title> = game.titles.iter().collect();
+    // The versions the user chose for this game: the newest of each unless changed in the library.
+    let selection = app.selection(application_id);
+    let chosen: Vec<&Title> = selection.chosen(game);
+    if !chosen.iter().any(|t| t.kind == TitleKind::Base) {
+        return Err("the base game is unticked under Contents in the library, so there's nothing to build on".into());
+    }
+    if settings.library_format == LibraryFormat::Nup {
+        several_versions(&chosen).map_or(Ok(()), Err)?;
+    }
+    // Newest versions the user turned off: the files holding them may go, like older versions do.
+    let turned_off: Vec<&Title> = game
+        .versions()
+        .into_iter()
+        .filter(|(t, v)| *v == Version::Newest && !selection.is_on(*v, t))
+        .map(|(t, _)| t)
+        .collect();
     let lib_files = lib_game.as_ref().map(game_files).unwrap_or_default();
     let base_dir = lib_game
         .as_ref()
@@ -424,7 +459,8 @@ fn apply(app: &App, id: u64, keys: &Keys, application_id: u64, cancel: &AtomicBo
     // Old files whose content is all in the new ones.
     let mut candidates = lib_files.clone();
     candidates.extend(a.ingest_files.iter().cloned());
-    let done = removable_sources(&all, application_id, &chosen, &candidates);
+    let accounted_for: Vec<&Title> = chosen.iter().chain(&turned_off).copied().collect();
+    let done = removable_sources(&all, application_id, &accounted_for, &candidates);
     for f in done.iter().filter(|f| !written.contains(f) && !kept.contains(f)) {
         if f.starts_with(&app.paths.ingest) && !f.starts_with(&lib_root) {
             finish_ingest_file(app, f);

@@ -125,6 +125,10 @@ impl Paths {
         self.config.join("settings.json")
     }
 
+    pub fn selections_file(&self) -> PathBuf {
+        self.config.join("selections.json")
+    }
+
     pub fn keys_file(&self) -> PathBuf {
         self.config.join("prod.keys")
     }

@@ -8,7 +8,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use cartwrite_core::plan::group;
+use cartwrite_core::plan::{group, key, Selection, TitleKey};
 use cartwrite_core::scan::{collect_files, is_supported};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,6 +45,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/settings", put(save_settings))
         .route("/api/keys", put(save_keys))
         .route("/api/games/{id}/rebuild", post(rebuild))
+        .route("/api/games/{id}/selection", put(save_selection))
         .route("/api/proposals/{id}/{action}", post(proposal_action))
         .route("/api/browse", get(browse))
         .route("/api/inspect", post(inspect))
@@ -111,7 +112,8 @@ async fn status(State(app): Shared) -> Json<Value> {
 async fn library(State(app): Shared) -> Json<Value> {
     let l = lock(&app.library);
     let root = &app.paths.library;
-    let mut games: Vec<GameView> = l.games.iter().map(|g| GameView::new(g, root)).collect();
+    let mut games: Vec<GameView> =
+        l.games.iter().map(|g| GameView::new(g, &app.selection(g.application_id), root)).collect();
     games.sort_by_key(|g| g.name.to_lowercase());
     let errors: Vec<Value> = l.errors.iter().map(|(p, e)| json!({ "file": rel(p, root), "error": e })).collect();
     Json(json!({ "rev": l.rev, "games": games, "errors": errors }))
@@ -168,6 +170,52 @@ async fn rebuild(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult 
     let name = lock(&app.library).game(id).map(|g| g.name.clone()).ok_or_else(|| bad("not in the library"))?;
     let job = app.jobs.enqueue(JobKind::Apply { application_id: id }, format!("Rebuild {name}"));
     Ok(Json(json!({ "job": job })))
+}
+
+/// A title ID (hex) and version, as the web page sends them.
+#[derive(Deserialize)]
+struct Pick(String, u32);
+
+fn parse_picks(picks: &[Pick]) -> Result<Vec<TitleKey>, (StatusCode, String)> {
+    picks.iter().map(|Pick(id, v)| Ok((parse_id(id)?, *v))).collect()
+}
+
+#[derive(Deserialize)]
+struct SelectionRequest {
+    /// Every version to put in the library; the others are left out.
+    chosen: Vec<Pick>,
+    #[serde(default)]
+    rebuild: bool,
+}
+
+/// Saves which versions of a library game's titles go into it, and rebuilds it when asked.
+async fn save_selection(State(app): Shared, UrlPath(id): UrlPath<String>, Json(req): Json<SelectionRequest>) -> ApiResult {
+    let id = parse_id(&id)?;
+    let chosen = parse_picks(&req.chosen)?;
+    let (name, selection) = {
+        let lib = lock(&app.library);
+        let g = lib.game(id).ok_or_else(|| bad("not in the library"))?;
+        let mut s = Selection::default();
+        for (t, v) in g.versions() {
+            s.set(v, t, chosen.contains(&key(t)));
+        }
+        if !s.chosen(g).iter().any(|t| t.kind == cartwrite_core::scan::TitleKind::Base) {
+            return Err(bad("keep the base game ticked: the library needs it to build the game"));
+        }
+        // Keep choices for versions that aren't in the library right now (their file may come back).
+        let old = app.selection(id);
+        let present: std::collections::HashSet<TitleKey> = g.titles.iter().chain(&g.superseded).map(key).collect();
+        s.include.extend(old.include.iter().filter(|k| !present.contains(k)));
+        s.exclude.extend(old.exclude.iter().filter(|k| !present.contains(k)));
+        (g.name.clone(), s)
+    };
+    app.set_selection(id, selection).map_err(|e| bad(format!("couldn't save the choice: {e}")))?;
+    lock(&app.library).rev += 1;
+    if req.rebuild {
+        let job = app.jobs.enqueue(JobKind::Apply { application_id: id }, format!("Rebuild {name}"));
+        return Ok(Json(json!({ "job": job })));
+    }
+    ok()
 }
 
 async fn proposal_action(State(app): Shared, UrlPath((id, action)): UrlPath<(String, String)>) -> ApiResult {
@@ -251,7 +299,8 @@ async fn inspect(State(app): Shared, Json(req): Json<InspectRequest>) -> ApiResu
             }
         }
         let root = PathBuf::from("/");
-        let games: Vec<GameView> = group(titles).iter().map(|g| GameView::new(g, &root)).collect();
+        let games: Vec<GameView> =
+            group(titles).iter().map(|g| GameView::new(g, &Selection::default(), &root)).collect();
         (games, errors)
     })
     .await
@@ -265,7 +314,8 @@ struct JobRequest {
     action: String,
     paths: Vec<PathBuf>,
     application_id: String,
-    title_ids: Option<Vec<String>>,
+    /// Title ID and version of each title to use: the newest of each when not given.
+    picks: Option<Vec<Pick>>,
     out_dir: PathBuf,
     #[serde(default)]
     with_dlc: bool,
@@ -279,7 +329,7 @@ async fn new_job(State(app): Shared, Json(req): Json<JobRequest>) -> ApiResult {
     }
     let out_dir = confine(&req.out_dir, roots).map_err(bad)?;
     let application_id = parse_id(&req.application_id)?;
-    let title_ids = req.title_ids.map(|ids| ids.iter().map(|s| parse_id(s)).collect::<Result<Vec<_>, _>>()).transpose()?;
+    let picks = req.picks.as_deref().map(parse_picks).transpose()?;
     // Label the job with the game's name (the files were read when they were inspected).
     let keys = app.keys().ok_or_else(|| bad("no keys loaded"))?;
     let (app2, files) = (app.clone(), inputs.clone());
@@ -293,7 +343,7 @@ async fn new_job(State(app): Shared, Json(req): Json<JobRequest>) -> ApiResult {
     .unwrap_or_else(|| format!("{application_id:016X}"));
     let (kind, label) = match req.action.as_str() {
         "extract" => (
-            JobKind::Extract { inputs, application_id, title_ids, with_dlc: req.with_dlc, out_dir },
+            JobKind::Extract { inputs, application_id, picks, with_dlc: req.with_dlc, out_dir },
             format!("Extract {name}"),
         ),
         a => {
@@ -308,7 +358,7 @@ async fn new_job(State(app): Shared, Json(req): Json<JobRequest>) -> ApiResult {
                 OutFormat::Nup => "NUP",
                 OutFormat::Nsps => "separate NSPs",
             };
-            (JobKind::Build { inputs, application_id, title_ids, format, out_dir }, format!("{name} → {what}"))
+            (JobKind::Build { inputs, application_id, picks, format, out_dir }, format!("{name} → {what}"))
         }
     };
     let job = app.jobs.enqueue(kind, label);

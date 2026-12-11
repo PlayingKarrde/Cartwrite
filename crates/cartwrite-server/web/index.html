@@ -60,6 +60,7 @@
   th { text-align: left; color: var(--faint); font-weight: 500; font-size: 12px; padding: 4px 8px; }
   td { padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
   td.num { text-align: right; white-space: nowrap; }
+  tr.off td:not(:first-child) { color: var(--faint); }
   .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
   .file { color: var(--dim); word-break: break-all; }
   .warnline { color: var(--warn); font-size: 12px; margin-top: 4px; }
@@ -302,24 +303,47 @@ function titleChips(g) {
   const kinds = g.titles.map(t => t.kind);
   const c = [];
   const base = g.titles.find(t => t.kind === 'Base');
-  const upd = g.titles.find(t => t.kind === 'Update');
+  const upds = g.titles.filter(t => t.kind === 'Update').sort((a, b) => b.version - a.version);
   c.push(base ? `<span class="chip ok">Base</span>` : `<span class="chip bad">No base game</span>`);
-  if (upd) c.push(`<span class="chip accent">Update ${esc(upd.version_label)}</span>`);
+  if (upds.length) c.push(`<span class="chip accent">Update ${esc(upds[0].version_label)}${upds.length > 1 ? ` +${upds.length - 1} older` : ''}</span>`);
   const dlc = kinds.filter(k => k === 'DLC').length;
   if (dlc) c.push(`<span class="chip">${dlc} DLC</span>`);
+  if (g.custom) c.push(`<span class="chip" title="You changed which versions go into the library">Versions chosen</span>`);
   if (g.warnings.length) c.push(`<span class="chip warn">${g.warnings.length} warning${g.warnings.length > 1 ? 's' : ''}</span>`);
   return c.join('');
 }
 
-function titleTable(titles, pick) {
-  return `<table><tr>${pick ? '<th></th>' : ''}<th>Type</th><th>Title ID</th><th>Version</th><th class="num">Size</th><th>File</th></tr>` +
-    titles.map(t => `<tr>${pick ? `<td><input type="checkbox" data-pick="${pick}" value="${t.title_id}" checked></td>` : ''}
+const tkey = (t) => `${t.title_id}:${t.version}`;
+const STATE = { older: 'older', duplicate: 'duplicate' };
+// Every version of each title, newest first, with a tick box for each one that can be chosen.
+// `on` says which are ticked; `short` shows file names without their folder.
+function contentsTable(contents, attr, on, short) {
+  return `<table><tr><th></th><th>Type</th><th>Title ID</th><th>Version</th><th></th><th class="num">Size</th><th>File</th></tr>` +
+    contents.map(t => { const dup = t.state === 'duplicate', ticked = !dup && on.has(tkey(t));
+      return `<tr class="${ticked ? '' : 'off'}"><td><input type="checkbox" ${attr} value="${tkey(t)}" ${ticked ? 'checked' : ''} ${dup ? 'disabled title="The same version is listed above"' : ''}></td>
       <td>${esc(t.kind)}</td><td class="mono">${t.title_id}</td><td>${esc(t.version_label)}</td>
-      <td class="num">${size(t.size)}</td><td class="file" title="${esc(t.file)}">${esc(pick ? t.file.split('/').pop() : t.file)}</td></tr>`).join('') + '</table>';
+      <td>${STATE[t.state] ? `<span class="chip">${STATE[t.state]}</span>` : ''}</td>
+      <td class="num">${size(t.size)}</td><td class="file" title="${esc(t.file)}">${esc(short ? t.file.split('/').pop() : t.file)}</td></tr>`; }).join('') + '</table>';
 }
+const savedSel = (g) => new Set(g.contents.filter(t => t.chosen).map(tkey));
+const sameSet = (a, b) => a.size === b.size && [...a].every(x => b.has(x));
+// Unsaved tick box changes in the library, per game.
+const selEdits = new Map();
 
 function iconHtml(g) {
   return g.has_icon ? `<img class="icon" loading="lazy" src="/api/icon/${g.id}.jpg?r=${libRev}" alt="">` : `<div class="icon">🎮</div>`;
+}
+
+function libContents(g) {
+  const edit = selEdits.get(g.id), on = edit || savedSel(g);
+  const changed = edit && !sameSet(edit, savedSel(g));
+  const older = g.contents.some(t => t.state === 'older');
+  return contentsTable(g.contents, `data-sel="${g.id}"`, on, false) +
+    `<div class="meta" style="margin-top:6px">Ticked versions go into the library. The newest of each is ticked unless you change it${older ? '; tick an older update to bundle it in, or untick the newest to go back to an older one' : ''}. New updates are ticked when they arrive.</div>` +
+    (changed ? `<div class="actions" style="margin-top:8px; justify-content:flex-start">
+      <button class="btn small primary" data-sel-save="${g.id}" data-rebuild-too="1">Save and rebuild</button>
+      <button class="btn small" data-sel-save="${g.id}">Save</button>
+      <button class="btn small" data-sel-undo="${g.id}">Undo</button></div>` : '');
 }
 
 function renderLibrary() {
@@ -339,8 +363,7 @@ function renderLibrary() {
         <button class="btn small" data-rebuild="${g.id}" title="Write this game again in the library format">Rebuild</button>
       </div>
       ${open.has(g.id) ? `<div class="details">
-        ${titleTable(g.titles)}
-        ${g.superseded.length ? `<h3>Older copies (left out)</h3>${titleTable(g.superseded)}` : ''}
+        ${libContents(g)}
         <h3>Files</h3>${g.files.map(f => `<div class="file mono">${esc(f)}</div>`).join('')}
         ${g.warnings.map(w => `<div class="warnline">⚠ ${esc(w)}</div>`).join('')}
       </div>` : ''}
@@ -350,8 +373,24 @@ function renderLibrary() {
   $('#lib-list').innerHTML = html;
 }
 
+$('#lib-list').onchange = (e) => {
+  const c = e.target.closest('[data-sel]'); if (!c) return;
+  const g = library.games.find(g => g.id === c.dataset.sel); if (!g) return;
+  const set = new Set(selEdits.get(g.id) || savedSel(g));
+  c.checked ? set.add(c.value) : set.delete(c.value);
+  sameSet(set, savedSel(g)) ? selEdits.delete(g.id) : selEdits.set(g.id, set);
+  renderLibrary();
+};
 $('#lib-list').onclick = act(async (e) => {
   const t = e.target.closest('button'); if (!t) return;
+  if (t.dataset.selUndo) { selEdits.delete(t.dataset.selUndo); renderLibrary(); }
+  if (t.dataset.selSave) {
+    const id = t.dataset.selSave, rebuild = !!t.dataset.rebuildToo;
+    const chosen = [...selEdits.get(id)].map(k => { const [tid, v] = k.split(':'); return [tid, Number(v)]; });
+    await api('PUT', `/api/games/${id}/selection`, { chosen, rebuild });
+    selEdits.delete(id);
+    toast(rebuild ? 'Saved. Rebuild queued, see Activity.' : 'Saved. It’s used the next time this game is rebuilt or updated.');
+  }
   if (t.dataset.toggle) { open.has(t.dataset.toggle) ? open.delete(t.dataset.toggle) : open.add(t.dataset.toggle); renderLibrary(); }
   if (t.dataset.rebuild) { await api('POST', `/api/games/${t.dataset.rebuild}/rebuild`); toast('Queued. See Activity.'); }
 });
@@ -445,8 +484,8 @@ $('#br-inspect').onclick = async () => {
       <div><div class="name">${esc(g.name)}</div><div class="meta">${[esc(g.publisher), `<span class="mono">${g.id}</span>`].filter(Boolean).join(' · ')}</div><div class="chips">${titleChips(g)}</div></div>
       <div></div>
       <div class="details">
-        ${titleTable(g.titles, g.id)}
-        ${g.superseded.length ? `<div class="meta" style="margin-top:6px">${g.superseded.length} older cop${g.superseded.length > 1 ? 'ies' : 'y'} left out.</div>` : ''}
+        ${contentsTable(g.contents, `data-pick="${g.id}"`, savedSel(g), true)}
+        ${g.contents.some(t => t.state === 'older') ? `<div class="meta" style="margin-top:6px">Tick an older update to bundle it into the XCI, or untick the newest to use an older one. A NUP or extracted folder takes one version of each.</div>` : ''}
         ${g.warnings.map(w => `<div class="warnline">⚠ ${esc(w)}</div>`).join('')}
         <div class="actions" style="margin-top: 10px; justify-content: flex-start">
           <button class="btn small primary" data-job="xci" ${noNca}>Build XCI</button>
@@ -461,14 +500,15 @@ $('#br-inspect').onclick = async () => {
     $('#tools-games').innerHTML = html;
   } catch (e) { $('#tools-games').innerHTML = ''; toast(e.message, true); }
 };
+$('#tools-games').onchange = (e) => { const c = e.target.closest('[data-pick]'); if (c) c.closest('tr').classList.toggle('off', !c.checked); };
 $('#tools-games').onclick = act(async (e) => {
   const b = e.target.closest('button[data-job]'); if (!b) return;
   const card = b.closest('[data-game]'); const id = card.dataset.game;
-  const ids = [...card.querySelectorAll(`[data-pick="${id}"]`)].filter(c => c.checked).map(c => c.value);
-  if (!ids.length) throw new Error('Tick at least one title.');
+  const picks = [...card.querySelectorAll(`[data-pick="${id}"]`)].filter(c => c.checked).map(c => { const [tid, v] = c.value.split(':'); return [tid, Number(v)]; });
+  if (!picks.length) throw new Error('Tick at least one title.');
   const out_dir = $('#out-dir').value.trim();
   if (!out_dir) throw new Error('Choose an output folder.');
-  await api('POST', '/api/jobs', { action: b.dataset.job, paths: [...browser.picked], application_id: id, title_ids: ids, out_dir, with_dlc: card.querySelector('[data-dlc]').checked });
+  await api('POST', '/api/jobs', { action: b.dataset.job, paths: [...browser.picked], application_id: id, picks, out_dir, with_dlc: card.querySelector('[data-dlc]').checked });
   toast('Queued. See Activity.');
 });
 

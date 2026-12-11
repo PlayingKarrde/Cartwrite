@@ -1,11 +1,12 @@
 //! Shared server state: settings, keys, the scan cache and the activity log.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use cartwrite_core::plan::Selection;
 use cartwrite_core::scan::{scan_file, Title};
 use cartwrite_core::Keys;
 use serde::Serialize;
@@ -24,6 +25,9 @@ pub struct App {
     pub library: Mutex<Library>,
     pub ingest: Mutex<Ingest>,
     pub jobs: Jobs,
+    /// Which versions of each game's titles go into the library, where the user changed it from the
+    /// newest of each. Saved in `<config>/selections.json`.
+    selections: Mutex<BTreeMap<u64, Selection>>,
     events: Mutex<VecDeque<Event>>,
     /// Set to wake the scanner thread before its next poll is due.
     wake: (Mutex<bool>, Condvar),
@@ -52,6 +56,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl App {
     pub fn new(paths: Paths) -> Arc<Self> {
         let settings = Settings::load(&paths.settings_file());
+        let selections = load_selections(&paths.selections_file());
         let app = Arc::new(Self {
             paths,
             settings: Mutex::new(settings),
@@ -60,6 +65,7 @@ impl App {
             library: Mutex::new(Library::default()),
             ingest: Mutex::new(Ingest::default()),
             jobs: Jobs::default(),
+            selections: Mutex::new(selections),
             events: Mutex::new(VecDeque::new()),
             wake: (Mutex::new(false), Condvar::new()),
         });
@@ -69,6 +75,26 @@ impl App {
 
     pub fn settings(&self) -> Settings {
         lock(&self.settings).clone()
+    }
+
+    /// Which versions of the game's titles go into the library.
+    pub fn selection(&self, application_id: u64) -> Selection {
+        lock(&self.selections).get(&application_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_selection(&self, application_id: u64, selection: Selection) -> std::io::Result<()> {
+        let mut all = lock(&self.selections);
+        if selection.is_default() {
+            all.remove(&application_id);
+        } else {
+            all.insert(application_id, selection);
+        }
+        let file: BTreeMap<String, &Selection> = all.iter().map(|(id, s)| (format!("{id:016X}"), s)).collect();
+        let path = self.paths.selections_file();
+        std::fs::create_dir_all(&self.paths.config)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&file).expect("selections serialize"))?;
+        std::fs::rename(tmp, path)
     }
 
     pub fn keys(&self) -> Option<Arc<Keys>> {
@@ -139,6 +165,12 @@ impl App {
             self.wake.1.wait_timeout_while(guard, timeout, |w| !*w).unwrap_or_else(|e| e.into_inner());
         *woken = false;
     }
+}
+
+fn load_selections(path: &Path) -> BTreeMap<u64, Selection> {
+    let file: BTreeMap<String, Selection> =
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    file.into_iter().filter_map(|(id, s)| Some((u64::from_str_radix(&id, 16).ok()?, s))).collect()
 }
 
 /// Remembers what each file holds, so unchanged files aren't read again.

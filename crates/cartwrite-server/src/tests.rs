@@ -277,3 +277,54 @@ fn an_unreadable_file_is_read_again_once_it_changes() {
     settle(&e.app);
     assert!(matches!(lock(&e.app.ingest).files[&f].state, ingest::FileState::Scanned(_)));
 }
+
+#[test]
+fn older_updates_can_be_bundled_or_gone_back_to() {
+    use cartwrite_core::plan::Version;
+    const UPD: u64 = APP | 0x800;
+    let e = env("versions", LibraryFormat::Xci);
+    base_nsp(&e.keys, &e.app.paths.library.join("Game.nsp"));
+    update_nsp(&e.keys, &e.app.paths.library.join("Game v2.nsp"), 0x20000);
+    update_nsp(&e.keys, &e.app.paths.library.join("Game v3.nsp"), 0x30000);
+    settle(&e.app);
+    let choose = |on: &[(u64, u32)]| {
+        let lib = lock(&e.app.library);
+        let g = &lib.games[0];
+        let mut s = e.app.selection(APP);
+        for (t, v) in g.versions() {
+            if v != Version::Duplicate {
+                s.set(v, t, on.contains(&(t.title_id, t.version)));
+            }
+        }
+        e.app.set_selection(APP, s).unwrap();
+    };
+
+    // Both updates in one XCI.
+    choose(&[(APP, 0), (UPD, 0x20000), (UPD, 0x30000)]);
+    e.app.jobs.enqueue(jobs::JobKind::Apply { application_id: APP }, "Rebuild".into());
+    settle(&e.app);
+    let lib = library_contents(&e.app, &e.keys);
+    assert_eq!(lib.len(), 1, "{lib:?}");
+    assert!(lib[0].0.ends_with("(1G+2U).xci"), "{lib:?}");
+    assert_eq!(lib[0].1, [(TitleKind::Base, APP, 0), (TitleKind::Update, UPD, 0x20000), (TitleKind::Update, UPD, 0x30000)]);
+
+    // A NUP can't hold two updates.
+    lock(&e.app.settings).library_format = LibraryFormat::Nup;
+    e.app.jobs.enqueue(jobs::JobKind::Apply { application_id: APP }, "Rebuild".into());
+    settle(&e.app);
+    let err = e.app.jobs.with_list(|l| l.last().unwrap().error.clone()).unwrap_or_default();
+    assert!(err.contains("Only one version of the update"), "{err}");
+    lock(&e.app.settings).library_format = LibraryFormat::Xci;
+
+    // Back to v2 alone: v3 is turned off, so the bundle goes to the trash.
+    choose(&[(APP, 0), (UPD, 0x20000)]);
+    e.app.jobs.enqueue(jobs::JobKind::Apply { application_id: APP }, "Rebuild".into());
+    settle(&e.app);
+    let lib = library_contents(&e.app, &e.keys);
+    assert_eq!(lib.len(), 1, "{lib:?}");
+    assert_eq!(lib[0].1, [(TitleKind::Base, APP, 0), (TitleKind::Update, UPD, 0x20000)]);
+
+    // The choice is saved for next time.
+    let saved = App::new(e.app.paths.clone()).selection(APP);
+    assert!(saved.exclude.contains(&(UPD, 0x30000)));
+}

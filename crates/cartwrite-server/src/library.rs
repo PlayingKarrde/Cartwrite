@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cartwrite_core::plan::{group, Game};
+use cartwrite_core::plan::{group, Game, Selection, Version};
 use cartwrite_core::scan::Title;
 use serde::Serialize;
 
@@ -71,7 +71,7 @@ pub fn rescan(app: &App) {
 
 // ------------------------------------------------------------------------------------------ JSON views
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct TitleView {
     pub kind: &'static str,
     pub title_id: String,
@@ -81,10 +81,14 @@ pub struct TitleView {
     pub file: String,
     /// In a NUP, so it can't go into an XCI or NSPs.
     pub from_nup: bool,
+    /// `newest`, `older` (left out unless ticked) or `duplicate` (can't be ticked).
+    pub state: &'static str,
+    /// Goes into what's made from the game.
+    pub chosen: bool,
 }
 
 impl TitleView {
-    pub fn new(t: &Title, root: &Path) -> Self {
+    pub fn new(t: &Title, version: Version, chosen: bool, root: &Path) -> Self {
         Self {
             kind: t.kind.label(),
             title_id: format!("{:016X}", t.title_id),
@@ -93,6 +97,12 @@ impl TitleView {
             size: t.size(false),
             file: rel(&t.source, root),
             from_nup: t.from_nup(),
+            state: match version {
+                Version::Newest => "newest",
+                Version::Older => "older",
+                Version::Duplicate => "duplicate",
+            },
+            chosen,
         }
     }
 }
@@ -104,25 +114,33 @@ pub struct GameView {
     pub publisher: String,
     pub display_version: Option<String>,
     pub has_icon: bool,
+    /// What goes into the library (or the conversion), as chosen.
     pub titles: Vec<TitleView>,
-    pub superseded: Vec<TitleView>,
+    /// Every version read, newest of each title first, with which are chosen.
+    pub contents: Vec<TitleView>,
+    /// The choice differs from the newest of each title.
+    pub custom: bool,
     pub files: Vec<String>,
     pub size: u64,
     pub warnings: Vec<String>,
 }
 
 impl GameView {
-    pub fn new(g: &Game, root: &Path) -> Self {
+    pub fn new(g: &Game, selection: &Selection, root: &Path) -> Self {
+        let chosen = selection.chosen(g);
+        let contents: Vec<TitleView> =
+            g.versions().into_iter().map(|(t, v)| TitleView::new(t, v, selection.is_on(v, t), root)).collect();
         Self {
             id: format!("{:016X}", g.application_id),
             name: g.name.clone(),
             publisher: g.publisher.clone(),
             display_version: g.display_version.clone(),
             has_icon: g.icon.is_some(),
-            titles: g.titles.iter().map(|t| TitleView::new(t, root)).collect(),
-            superseded: g.superseded.iter().map(|t| TitleView::new(t, root)).collect(),
+            titles: contents.iter().filter(|t| t.chosen).cloned().collect(),
+            contents,
+            custom: !selection.is_default(),
             files: game_files(g).iter().map(|f| rel(f, root)).collect(),
-            size: g.titles.iter().map(|t| t.size(false)).sum(),
+            size: chosen.iter().map(|t| t.size(false)).sum(),
             warnings: g.warnings(),
         }
     }
