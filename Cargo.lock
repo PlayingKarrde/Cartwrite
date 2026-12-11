@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "cartwrite"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "cartwrite-core",
  "eframe",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "cartwrite-android"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "android_logger",
  "cartwrite",
@@ -704,14 +704,14 @@ dependencies = [
 
 [[package]]
 name = "cartwrite-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "cartwrite-core",
 ]
 
 [[package]]
 name = "cartwrite-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aes",
  "dirs",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "cartwrite-server"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "cartwrite-core",
