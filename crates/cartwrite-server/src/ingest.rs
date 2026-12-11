@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use cartwrite_core::plan::{group, Game};
+use cartwrite_core::plan::{group, key, Game, Selection, TitleKey};
 use cartwrite_core::scan::{Title, TitleKind};
 use serde::Serialize;
 
@@ -108,6 +108,9 @@ pub enum ProposalKind {
     Update,
     /// Nothing the library doesn't already have.
     AlreadyHave,
+    /// Only versions older than the library's (or ones turned off for the game): left alone until the
+    /// user says whether to add them next to the newest, use them instead, or clear them away.
+    Older,
     /// An update or DLC for a game whose base game isn't in the library (yet).
     NeedsBase,
     /// Can't be stored in the library format from these files (see the note), for example an update for a
@@ -133,6 +136,11 @@ pub struct Proposal {
     pub failed: Option<String>,
     /// The job applying it, while there is one.
     pub job: Option<u64>,
+    /// Older versions it offers, and the newest versions "use instead" turns off.
+    #[serde(skip)]
+    pub older: Vec<TitleKey>,
+    #[serde(skip)]
+    pub replaces: Vec<TitleKey>,
 }
 
 fn hex_id<S: serde::Serializer>(id: &u64, s: S) -> Result<S::Ok, S::Error> {
@@ -148,9 +156,18 @@ pub struct Assessment {
     pub note: Option<String>,
     /// Ingest files that hold this game's titles.
     pub ingest_files: Vec<PathBuf>,
+    /// Older versions in the ingest folder that the library doesn't hold and that aren't chosen.
+    pub older: Vec<TitleKey>,
+    /// The newest version of each title in `older`, which "use instead" turns off.
+    pub replaces: Vec<TitleKey>,
 }
 
-pub fn assess(lib_game: Option<&Game>, ingest_titles: Vec<Title>, format: LibraryFormat) -> Option<Assessment> {
+pub fn assess(
+    lib_game: Option<&Game>,
+    ingest_titles: Vec<Title>,
+    format: LibraryFormat,
+    selection: &Selection,
+) -> Option<Assessment> {
     let application_id = ingest_titles.first().or(lib_game.and_then(|g| g.titles.first()))?.application_id;
     let mut ingest_files: Vec<PathBuf> = Vec::new();
     for t in &ingest_titles {
@@ -158,41 +175,72 @@ pub fn assess(lib_game: Option<&Game>, ingest_titles: Vec<Title>, format: Librar
             ingest_files.push(t.source.as_ref().clone());
         }
     }
+    let in_lib: HashSet<TitleKey> =
+        lib_game.map(|g| g.titles.iter().chain(&g.superseded).map(key).collect()).unwrap_or_default();
     let mut all: Vec<Title> = lib_game.map(|g| g.titles.iter().chain(&g.superseded).cloned().collect()).unwrap_or_default();
-    all.extend(ingest_titles);
+    all.extend(ingest_titles.iter().cloned());
     let game = group(all).into_iter().find(|g| g.application_id == application_id)?;
+    let chosen: HashSet<TitleKey> = selection.chosen(&game).iter().map(|t| key(t)).collect();
+    // Newest version of each title the library holds, to compare with.
+    let lib_newest = |t: &Title| lib_game.and_then(|g| g.titles.iter().find(|o| o.title_id == t.title_id));
+    let what = |t: &Title| match t.kind {
+        TitleKind::Base => format!("Base game {}", t.version_label()),
+        TitleKind::Update => format!("Update {}", t.version_label()),
+        k => format!("{} {:016X} {}", k.label(), t.title_id, t.version_label()),
+    };
 
-    let from_ingest: Vec<&Title> = game.titles.iter().filter(|t| ingest_files.contains(&t.source)).collect();
-    let lib_has_base = lib_game.is_some_and(|g| g.base().is_some());
-    let changes: Vec<String> = from_ingest
+    // Each version in the ingest folder once, in the game's order.
+    let mut seen = HashSet::new();
+    let ingest: Vec<&Title> = game
+        .titles
         .iter()
-        .map(|t| {
-            let old = lib_game.and_then(|g| g.titles.iter().find(|o| o.title_id == t.title_id));
-            let what = match t.kind {
-                TitleKind::Base => "Base game".to_string(),
-                TitleKind::Update => "Update".to_string(),
-                k => format!("{} {:016X}", k.label(), t.title_id),
-            };
-            match old {
-                Some(o) => format!("{what} {} → {}", o.version_label(), t.version_label()),
-                None if t.kind == TitleKind::Base => format!("{what} {}", t.version_label()),
-                None => format!("{what} {} (new)", t.version_label()),
-            }
-        })
+        .chain(&game.superseded)
+        .filter(|t| ingest_files.contains(&t.source) && seen.insert(key(t)))
         .collect();
+    let mut changes = Vec::new();
+    let (mut adds, mut older) = (0, Vec::new());
+    for t in &ingest {
+        let k = key(t);
+        let newest = game.titles.iter().find(|o| o.title_id == t.title_id).expect("grouped");
+        if in_lib.contains(&k) {
+            changes.push(format!("{} is already in the library", what(t)));
+        } else if chosen.contains(&k) {
+            adds += 1;
+            changes.push(match lib_newest(t) {
+                Some(o) if o.version < t.version => format!("{} → {}", what(o), t.version_label()),
+                Some(o) => format!("{} (new, kept with {})", what(t), o.version_label()),
+                None if t.kind == TitleKind::Base => what(t),
+                None => format!("{} (new)", what(t)),
+            });
+        } else if key(newest) == k {
+            older.push(k);
+            changes.push(format!("{} (you turned this version off for this game)", what(t)));
+        } else {
+            older.push(k);
+            changes.push(format!("{} (older than the {} in the library)", what(t), newest.version_label()));
+        }
+    }
     let note = nup_problem(&game, format);
-    let kind = if from_ingest.is_empty() {
+    let kind = if adds == 0 && older.is_empty() {
         ProposalKind::AlreadyHave
     } else if game.base().is_none() {
         ProposalKind::NeedsBase
     } else if note.is_some() {
         ProposalKind::Blocked
-    } else if !lib_has_base {
+    } else if adds == 0 {
+        ProposalKind::Older
+    } else if !lib_game.is_some_and(|g| g.base().is_some()) {
         ProposalKind::New
     } else {
         ProposalKind::Update
     };
-    Some(Assessment { game, kind, changes, note, ingest_files })
+    // What "Use instead" turns off: the newest version of each title an older one is offered for.
+    let replaces: Vec<TitleKey> = older
+        .iter()
+        .filter_map(|(id, _)| game.titles.iter().find(|t| t.title_id == *id).map(key))
+        .filter(|k| !older.contains(k))
+        .collect();
+    Some(Assessment { game, kind, changes, note, ingest_files, older, replaces })
 }
 
 /// Why `game` can't be written in `format`, when its titles come from a NUP. A NUP holds the game's
@@ -316,7 +364,7 @@ pub fn poll(app: &App) {
         let busy = app.jobs.busy_apps();
         apps.into_iter()
             .filter_map(|id| {
-                let a = assess(lib.game(id), ing.titles_for(id), settings.library_format)?;
+                let a = assess(lib.game(id), ing.titles_for(id), settings.library_format, &app.selection(id))?;
                 let dismissed = ing.dismissed.get(&id).is_some_and(|fs| *fs == a.ingest_files);
                 let failed = ing
                     .failed
@@ -334,6 +382,8 @@ pub fn poll(app: &App) {
                     dismissed,
                     failed,
                     job: busy.get(&id).copied(),
+                    older: a.older,
+                    replaces: a.replaces,
                 })
             })
             .collect::<Vec<_>>()
@@ -347,7 +397,8 @@ pub fn poll(app: &App) {
                     app.jobs.enqueue(JobKind::Apply { application_id: p.application_id }, format!("Update {}", p.name));
                 }
                 ProposalKind::AlreadyHave => clear_redundant(app, p.application_id),
-                ProposalKind::NeedsBase | ProposalKind::Blocked => {}
+                // Older versions wait for the user to say what they're for.
+                ProposalKind::Older | ProposalKind::NeedsBase | ProposalKind::Blocked => {}
             }
         }
     }
@@ -374,6 +425,28 @@ pub fn note_failure(app: &App, application_id: u64, error: &str) {
     }
 }
 
+/// Puts the older versions `p` offers into the game, next to the newest (or, with `replace`, instead of it),
+/// and queues the rebuild.
+pub fn take_older(app: &App, p: &Proposal, replace: bool) -> Result<(), String> {
+    if p.older.is_empty() {
+        return Err("there's no older version waiting for that game".into());
+    }
+    let id = p.application_id;
+    let mut s = app.selection(id);
+    for k in &p.older {
+        s.include.insert(*k);
+        s.exclude.remove(k);
+    }
+    if replace {
+        s.exclude.extend(p.replaces.iter().copied());
+    }
+    app.set_selection(id, s).map_err(|e| format!("couldn't save the choice: {e}"))?;
+    lock(&app.ingest).failed.remove(&id);
+    lock(&app.library).rev += 1;
+    app.jobs.enqueue(JobKind::Apply { application_id: id }, format!("Update {}", p.name));
+    Ok(())
+}
+
 /// Moves ingest files that hold nothing newer than the library out of the way.
 pub fn clear_redundant(app: &App, application_id: u64) {
     let (lib_game, all) = {
@@ -384,14 +457,16 @@ pub fn clear_redundant(app: &App, application_id: u64) {
         (lib.game(application_id).cloned(), all)
     };
     let ingest_titles = lock(&app.ingest).titles_for(application_id);
-    let Some(a) = assess(lib_game.as_ref(), ingest_titles, app.settings().library_format) else { return };
-    if a.kind != ProposalKind::AlreadyHave {
+    let selection = app.selection(application_id);
+    let Some(a) = assess(lib_game.as_ref(), ingest_titles, app.settings().library_format, &selection) else { return };
+    // Older versions are only cleared when the user asks (this is only called for them from the page).
+    if !matches!(a.kind, ProposalKind::AlreadyHave | ProposalKind::Older) {
         return;
     }
     let chosen: Vec<&Title> = a.game.titles.iter().collect();
     let done = cartwrite_core::plan::removable_sources(&all, application_id, &chosen, &a.ingest_files);
     for f in done {
-        app.info(format!("{}: {} holds nothing newer than the library", a.game.name, rel(&f, &app.paths.ingest)));
+        app.info(format!("{}: {} holds nothing the library will use", a.game.name, rel(&f, &app.paths.ingest)));
         finish_ingest_file(app, &f);
     }
     app.wake();

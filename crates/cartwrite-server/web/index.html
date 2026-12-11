@@ -398,6 +398,7 @@ $('#lib-list').onclick = act(async (e) => {
 // ---------------------------------------------------------------- ingest
 const KIND = {
   update: ['accent', 'Update'], new: ['ok', 'New game'], already_have: ['', 'Already in library'], needs_base: ['warn', 'Waiting for base game'],
+  older: ['warn', 'Older version'],
   blocked: ['bad', 'Can’t apply'],
 };
 function renderIngest() {
@@ -412,11 +413,13 @@ function renderIngest() {
     else if (p.failed) buttons = `<span class="chip bad">Failed</span><button class="btn small primary" data-p="apply" data-id="${p.application_id}">Retry</button><button class="btn small" data-p="dismiss" data-id="${p.application_id}">Ignore</button>`;
     else if (p.dismissed) buttons = `<span class="chip">Ignored</span><button class="btn small" data-p="undismiss" data-id="${p.application_id}">Undo</button>`;
     else if (p.kind === 'update' || p.kind === 'new') buttons = `<button class="btn small primary" data-p="apply" data-id="${p.application_id}">Apply</button><button class="btn small" data-p="dismiss" data-id="${p.application_id}">Ignore</button>`;
+    else if (p.kind === 'older') buttons = `<button class="btn small primary" data-p="bundle" data-id="${p.application_id}" title="Put it in the game's XCI next to the version the library has">Add alongside</button><button class="btn small" data-p="replace" data-id="${p.application_id}" title="Rebuild the game with this version instead of the newest. The newer file goes to the trash">Use instead</button><button class="btn small" data-p="clear" data-id="${p.application_id}">Clear from ingest</button>`;
     else if (p.kind === 'already_have') buttons = `<button class="btn small" data-p="clear" data-id="${p.application_id}">Clear from ingest</button>`;
     return `<div class="card">
       <div class="row"><div><span class="name">${esc(p.name)}</span> <span class="chip ${cls}">${label}</span> <span class="meta mono">${p.application_id}</span></div>
       <div class="actions">${buttons}</div></div>
       ${p.changes.length ? `<ul class="changes">${p.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
+      ${p.kind === 'older' && !job ? `<div class="meta">The library has a newer version. Add this one alongside it, use it instead, or clear it from the ingest folder. You can change which versions are used later under Contents in the library.</div>` : ''}
       ${p.kind === 'needs_base' ? `<div class="meta">The library has no base game for this yet. It's applied once the base game turns up.</div>` : ''}
       ${p.note ? `<div class="warnline">${esc(p.note)}</div>` : ''}
       ${p.failed && !job ? `<div class="errline">Last attempt failed: ${esc(p.failed)}. It isn't retried on its own until the files change.</div>` : ''}
@@ -426,7 +429,7 @@ function renderIngest() {
   if (!ing.proposals.length) html = `<div class="empty">Nothing waiting. Put games, updates or DLC in <span class="mono">${esc(status.paths.ingest)}</span>${auto ? ' and they\'re added to the library automatically.' : ' and apply them here.'}</div>`;
   setHtml($('#ingest-proposals'), html);
   setHtml($('#ingest-files'), ing.files.length ? `<table><tr><th>File</th><th class="num">Size</th><th>State</th></tr>` + ing.files.map(f => `<tr>
-    <td class="file">${esc(f.file)}${f.error ? `<div class="errline">${esc(f.error)}</div>` : ''}</td><td class="num">${size(f.size)}</td>
+    <td class="file">${esc(f.file)}${f.contents.length ? `<div class="meta">${f.contents.map(c => `${esc(c.game)}: ${esc(c.kind)} ${esc(c.version_label)}${c.kind === 'Base' || c.kind === 'Update' ? '' : ` <span class="mono">${c.title_id}</span>`}`).join('<br>')}</div>` : ''}${f.error ? `<div class="errline">${esc(f.error)}</div>` : ''}</td><td class="num">${size(f.size)}</td>
     <td>${fileState(f, ing.stable_secs)}</td></tr>`).join('') + '</table>'
     : '<div class="meta">Empty.</div>');
 }

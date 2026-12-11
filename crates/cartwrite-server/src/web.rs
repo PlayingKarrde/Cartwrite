@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::fsutil::{confine, secs};
-use crate::ingest::{clear_redundant, FileState};
+use crate::ingest::{clear_redundant, take_older, FileState};
 use crate::jobs::{JobKind, OutFormat};
 use crate::library::{rel, GameView};
 use crate::settings::Settings;
@@ -66,6 +66,9 @@ async fn status(State(app): Shared) -> Json<Value> {
             "errors": l.errors.len(),
         })
     };
+    // Game names from the library, for the ingest files (taken first: the library is locked before the ingest).
+    let names: std::collections::HashMap<u64, String> =
+        lock(&app.library).games.iter().map(|g| (g.application_id, g.name.clone())).collect();
     let ingest = {
         let ing = lock(&app.ingest);
         let files: Vec<Value> = ing
@@ -77,12 +80,33 @@ async fn status(State(app): Shared) -> Json<Value> {
                     FileState::Scanned(_) => ("read", None),
                     FileState::Error(e) => ("error", Some(e.clone())),
                 };
+                let contents: Vec<Value> = match &f.state {
+                    FileState::Scanned(titles) => titles
+                        .iter()
+                        .map(|t| {
+                            let game = names
+                                .get(&t.application_id)
+                                .cloned()
+                                .or_else(|| t.nacp.as_ref().map(|n| n.title.clone()))
+                                .unwrap_or_else(|| format!("{:016X}", t.application_id));
+                            json!({
+                                "game": game,
+                                "kind": t.kind.label(),
+                                "title_id": format!("{:016X}", t.title_id),
+                                "version": t.version,
+                                "version_label": t.version_label(),
+                            })
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 json!({
                     "file": rel(p, &app.paths.ingest),
                     "size": f.size,
                     "modified": f.mtime.map(secs),
                     "state": state,
                     "error": error,
+                    "contents": contents,
                     "unchanged_for": f.since.elapsed().as_secs(),
                     "seen_for": f.first_seen.elapsed().as_secs(),
                     "changes": f.changes,
@@ -227,6 +251,9 @@ async fn proposal_action(State(app): Shared, UrlPath((id, action)): UrlPath<(Str
             lock(&app.ingest).failed.remove(&id);
             app.jobs.enqueue(JobKind::Apply { application_id: id }, format!("Update {}", p.name));
         }
+        // Older versions: keep them next to the newest, or use them instead of it, and rebuild.
+        // Older versions: keep them next to the newest, or use them instead of it, and rebuild.
+        "bundle" | "replace" => take_older(&app, &p, action == "replace").map_err(bad)?,
         "dismiss" => {
             lock(&app.ingest).dismissed.insert(id, p.files.clone());
         }

@@ -376,7 +376,7 @@ fn apply(app: &App, id: u64, keys: &Keys, application_id: u64, cancel: &AtomicBo
         all.extend(ing.all_titles());
         ing.all_titles().into_iter().filter(|t| t.application_id == application_id).collect()
     };
-    let a = assess(lib_game.as_ref(), ingest_titles, settings.library_format)
+    let a = assess(lib_game.as_ref(), ingest_titles, settings.library_format, &app.selection(application_id))
         .ok_or("this game is no longer in the library or the ingest folder")?;
     let game = &a.game;
     if game.base().is_none() {

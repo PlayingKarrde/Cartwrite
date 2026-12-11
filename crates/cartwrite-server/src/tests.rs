@@ -179,17 +179,17 @@ fn update_goes_into_a_folder_of_nsps_and_a_newer_one_replaces_it() {
 }
 
 #[test]
-fn older_content_is_cleared_and_updates_without_a_base_wait() {
+fn copies_are_cleared_and_updates_without_a_base_wait() {
     let e = env("older", LibraryFormat::Xci);
     base_nsp(&e.keys, &e.app.paths.library.join("Game.nsp"));
     update_nsp(&e.keys, &e.app.paths.library.join("Game update.nsp"), 0x30000);
     settle(&e.app);
 
-    // An older update: nothing to do, so it's moved out of the ingest folder.
-    update_nsp(&e.keys, &e.app.paths.ingest.join("old update.nsp"), 0x10000);
+    // A copy of what the library has: nothing to do, so it's moved out of the ingest folder.
+    update_nsp(&e.keys, &e.app.paths.ingest.join("same update.nsp"), 0x30000);
     settle(&e.app);
     assert!(e.app.jobs.with_list(|l| l.is_empty()));
-    assert!(e.app.paths.processed().join("old update.nsp").is_file());
+    assert!(e.app.paths.processed().join("same update.nsp").is_file());
     assert_eq!(files_under(&e.app.paths.library).len(), 2);
 
     // An update for a game that isn't in the library waits for its base game.
@@ -327,4 +327,55 @@ fn older_updates_can_be_bundled_or_gone_back_to() {
     // The choice is saved for next time.
     let saved = App::new(e.app.paths.clone()).selection(APP);
     assert!(saved.exclude.contains(&(UPD, 0x30000)));
+}
+
+/// An update older than the library's waits to be added, next to the newest or instead of it.
+fn older_update_offered() -> Env {
+    let e = env("older-offer", LibraryFormat::Xci);
+    base_nsp(&e.keys, &e.app.paths.library.join("Game.nsp"));
+    update_nsp(&e.keys, &e.app.paths.library.join("Game update.nsp"), 0x30000);
+    settle(&e.app);
+    update_nsp(&e.keys, &e.app.paths.ingest.join("old update.nsp"), 0x10000);
+    settle(&e.app);
+    let proposals = lock(&e.app.ingest).proposals.clone();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].kind, ProposalKind::Older);
+    assert_eq!(proposals[0].changes, ["Update v65536 (older than the v196608 in the library)"]);
+    // Not cleared or applied on its own, even with auto-apply on.
+    assert!(e.app.jobs.with_list(|l| l.is_empty()));
+    assert!(e.app.paths.ingest.join("old update.nsp").is_file());
+    e
+}
+
+#[test]
+fn an_older_update_can_be_added_alongside_the_newest() {
+    let e = older_update_offered();
+    let p = lock(&e.app.ingest).proposals[0].clone();
+    ingest::take_older(&e.app, &p, false).unwrap();
+    settle(&e.app);
+    let lib = library_contents(&e.app, &e.keys);
+    assert_eq!(lib.len(), 1, "{lib:?}");
+    assert_eq!(lib[0].1, [(TitleKind::Base, APP, 0), (TitleKind::Update, APP | 0x800, 0x10000), (TitleKind::Update, APP | 0x800, 0x30000)]);
+    assert!(e.app.paths.processed().join("old update.nsp").is_file());
+    assert!(lock(&e.app.ingest).proposals.is_empty());
+}
+
+#[test]
+fn an_older_update_can_be_used_instead_of_the_newest() {
+    let e = older_update_offered();
+    let p = lock(&e.app.ingest).proposals[0].clone();
+    ingest::take_older(&e.app, &p, true).unwrap();
+    settle(&e.app);
+    let lib = library_contents(&e.app, &e.keys);
+    assert_eq!(lib.len(), 1, "{lib:?}");
+    assert_eq!(lib[0].1, [(TitleKind::Base, APP, 0), (TitleKind::Update, APP | 0x800, 0x10000)]);
+    assert!(lock(&e.app.ingest).proposals.is_empty());
+}
+
+#[test]
+fn an_older_update_can_be_cleared_from_ingest() {
+    let e = older_update_offered();
+    ingest::clear_redundant(&e.app, APP);
+    assert!(e.app.paths.processed().join("old update.nsp").is_file());
+    assert_eq!(files_under(&e.app.paths.library).len(), 2);
 }
