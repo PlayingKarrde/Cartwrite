@@ -241,6 +241,8 @@ fn unfinished_output_names() {
     assert!(!u("movie.mkv.part"));
 }
 
+// Makes a folder read-only with Unix permissions to make the job fail.
+#[cfg(unix)]
 #[test]
 fn a_failed_update_is_not_retried_until_its_files_change() {
     use std::os::unix::fs::PermissionsExt;
