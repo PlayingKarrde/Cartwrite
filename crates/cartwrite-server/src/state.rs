@@ -166,7 +166,10 @@ impl ScanCache {
             Ok(r) => r.map_err(|e| e.to_string()),
             Err(_) => Err("couldn't read this file (the reader crashed on it)".into()),
         };
-        lock(&self.map).insert(path.to_path_buf(), CacheEntry { size, mtime, result: result.clone() });
+        // Failures aren't kept: a file read while it was still being copied may well read fine later.
+        if result.is_ok() {
+            lock(&self.map).insert(path.to_path_buf(), CacheEntry { size, mtime, result: result.clone() });
+        }
         result
     }
 

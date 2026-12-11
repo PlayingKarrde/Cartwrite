@@ -370,6 +370,7 @@ function renderIngest() {
     const [cls, label] = KIND[p.kind]; const job = p.job && jobs[p.job];
     let buttons = '';
     if (job) buttons = `<span class="chip accent">${job.status === 'running' ? 'Applying ' + (job.total ? Math.floor(job.done * 100 / job.total) + '%' : '…') : 'Queued'}</span>`;
+    else if (p.failed) buttons = `<span class="chip bad">Failed</span><button class="btn small primary" data-p="apply" data-id="${p.application_id}">Retry</button><button class="btn small" data-p="dismiss" data-id="${p.application_id}">Ignore</button>`;
     else if (p.dismissed) buttons = `<span class="chip">Ignored</span><button class="btn small" data-p="undismiss" data-id="${p.application_id}">Undo</button>`;
     else if (p.kind === 'update' || p.kind === 'new') buttons = `<button class="btn small primary" data-p="apply" data-id="${p.application_id}">Apply</button><button class="btn small" data-p="dismiss" data-id="${p.application_id}">Ignore</button>`;
     else if (p.kind === 'already_have') buttons = `<button class="btn small" data-p="clear" data-id="${p.application_id}">Clear from ingest</button>`;
@@ -379,6 +380,7 @@ function renderIngest() {
       ${p.changes.length ? `<ul class="changes">${p.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}
       ${p.kind === 'needs_base' ? `<div class="meta">The library has no base game for this yet. It's applied once the base game turns up.</div>` : ''}
       ${p.note ? `<div class="warnline">${esc(p.note)}</div>` : ''}
+      ${p.failed && !job ? `<div class="errline">Last attempt failed: ${esc(p.failed)}. It isn't retried on its own until the files change.</div>` : ''}
       <div class="meta" style="margin-top:6px">${p.files.map(esc).join('<br>')}</div>
     </div>`;
   }).join('');
@@ -386,8 +388,17 @@ function renderIngest() {
   setHtml($('#ingest-proposals'), html);
   setHtml($('#ingest-files'), ing.files.length ? `<table><tr><th>File</th><th class="num">Size</th><th>State</th></tr>` + ing.files.map(f => `<tr>
     <td class="file">${esc(f.file)}${f.error ? `<div class="errline">${esc(f.error)}</div>` : ''}</td><td class="num">${size(f.size)}</td>
-    <td>${f.state === 'waiting' ? (status.keys_loaded ? 'Waiting for it to finish copying' : 'Waiting for keys') : f.state === 'read' ? 'Read' : '<span class="lvl-error">Unreadable</span>'}</td></tr>`).join('') + '</table>'
+    <td>${fileState(f, ing.stable_secs)}</td></tr>`).join('') + '</table>'
     : '<div class="meta">Empty.</div>');
+}
+const secs = (n) => n < 90 ? `${n} s` : n < 5400 ? `${Math.round(n / 60)} min` : `${(n / 3600).toFixed(1)} h`;
+function fileState(f, stable) {
+  if (f.state === 'read') return 'Read';
+  if (f.state === 'error') return '<span class="lvl-error">Unreadable</span><div class="meta">Tried again every 5 minutes</div>';
+  if (!status.keys_loaded) return 'Waiting for keys';
+  const left = Math.max(0, stable - f.unchanged_for);
+  const changing = f.changes ? `Changed ${f.changes} time${f.changes > 1 ? 's' : ''} (last: ${esc(f.last_change)}), unchanged for ${secs(f.unchanged_for)}` : `Unchanged for ${secs(f.unchanged_for)}`;
+  return `${left > 0 ? 'Waiting for it to finish copying' : 'Reading…'}<div class="meta">${changing}${left > 0 ? ` · picked up after ${secs(stable)} without changes` : ''} · here for ${secs(f.seen_for)}</div>`;
 }
 $('#ingest-proposals').onclick = act(async (e) => {
   const b = e.target.closest('button[data-p]'); if (!b) return;

@@ -22,13 +22,26 @@ pub struct Ingest {
     /// Games the user said to leave alone, with the files they were offered from. The game comes back
     /// when those files change.
     pub dismissed: BTreeMap<u64, Vec<PathBuf>>,
+    /// Games whose last update job failed, with the files it was tried with (and their size and
+    /// modified time) and the error. Not retried on their own until those files change.
+    pub failed: BTreeMap<u64, (Vec<Fingerprint>, String)>,
 }
+
+/// A file's path, size and modified time: when any of them changes, the file is treated as new.
+pub type Fingerprint = (PathBuf, u64, Option<SystemTime>);
 
 pub struct IngestFile {
     pub size: u64,
     pub mtime: Option<SystemTime>,
     /// When size and mtime were last seen to change.
     pub since: Instant,
+    /// When the file first turned up.
+    pub first_seen: Instant,
+    /// How often its size or modified time has been seen to change, and what changed last time.
+    pub changes: u32,
+    pub last_change: &'static str,
+    /// When reading it last failed, so an unreadable file is tried again now and then.
+    pub failed_at: Option<Instant>,
     pub state: FileState,
 }
 
@@ -58,6 +71,19 @@ impl Ingest {
             .filter(|t| t.application_id == application_id)
             .cloned()
             .collect()
+    }
+
+    /// The current size and modified time of `files`.
+    pub fn fingerprint(&self, files: &[PathBuf]) -> Vec<Fingerprint> {
+        let mut fp: Vec<Fingerprint> = files
+            .iter()
+            .map(|p| match self.files.get(p) {
+                Some(f) => (p.clone(), f.size, f.mtime),
+                None => (p.clone(), 0, None),
+            })
+            .collect();
+        fp.sort();
+        fp
     }
 
     /// Every title read from the ingest folder.
@@ -103,6 +129,8 @@ pub struct Proposal {
     #[serde(rename = "files")]
     pub file_names: Vec<String>,
     pub dismissed: bool,
+    /// The error of the last attempt, when it failed and the files haven't changed since.
+    pub failed: Option<String>,
     /// The job applying it, while there is one.
     pub job: Option<u64>,
 }
@@ -208,19 +236,44 @@ pub fn poll(app: &App) {
         for p in &found {
             let Ok(md) = std::fs::metadata(p) else { continue };
             let (size, mtime) = (md.len(), md.modified().ok());
-            let f = ing.files.entry(p.clone()).or_insert(IngestFile { size, mtime, since: now, state: FileState::Pending });
+            let f = match ing.files.entry(p.clone()) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    app.info(format!("New in the ingest folder: {}. Waiting until it stops changing.", rel(p, &root)));
+                    e.insert(IngestFile {
+                        size,
+                        mtime,
+                        since: now,
+                        first_seen: now,
+                        changes: 0,
+                        last_change: "",
+                        failed_at: None,
+                        state: FileState::Pending,
+                    })
+                }
+            };
             if f.size != size || f.mtime != mtime {
-                *f = IngestFile { size, mtime, since: now, state: FileState::Pending };
+                f.last_change = if f.size != size { "size" } else { "modified time" };
+                f.changes += 1;
+                (f.size, f.mtime, f.since, f.failed_at, f.state) = (size, mtime, now, None, FileState::Pending);
             }
-            if matches!(f.state, FileState::Pending) && now.duration_since(f.since) >= stable_after {
+            let settled = now.duration_since(f.since) >= stable_after;
+            // An unreadable file is tried again every few minutes, in case it was read too early.
+            let retry = matches!(f.state, FileState::Error(_)) && f.failed_at.is_none_or(|t| now.duration_since(t) >= RETRY_AFTER);
+            if settled && (matches!(f.state, FileState::Pending) || retry) {
                 to_scan.push((p.clone(), size, mtime));
             }
         }
         let files: HashSet<&PathBuf> = ing.files.keys().collect();
+        let failed_gone: Vec<u64> =
+            ing.failed.iter().filter(|(_, (fp, _))| !fp.iter().all(|f| files.contains(&f.0))).map(|(id, _)| *id).collect();
         let dismissed_gone: Vec<u64> =
             ing.dismissed.iter().filter(|(_, fs)| !fs.iter().all(|f| files.contains(f))).map(|(id, _)| *id).collect();
         for id in dismissed_gone {
             ing.dismissed.remove(&id);
+        }
+        for id in failed_gone {
+            ing.failed.remove(&id);
         }
     }
 
@@ -236,7 +289,10 @@ pub fn poll(app: &App) {
                     f.state = FileState::Scanned(t);
                 }
                 Err(e) => {
-                    app.warn(format!("Couldn't read {}: {e}", rel(&p, &root)));
+                    if !matches!(&f.state, FileState::Error(old) if *old == e) {
+                        app.warn(format!("Couldn't read {}: {e}", rel(&p, &root)));
+                    }
+                    f.failed_at = Some(Instant::now());
                     f.state = FileState::Error(e);
                 }
             }
@@ -262,6 +318,11 @@ pub fn poll(app: &App) {
             .filter_map(|id| {
                 let a = assess(lib.game(id), ing.titles_for(id), settings.library_format)?;
                 let dismissed = ing.dismissed.get(&id).is_some_and(|fs| *fs == a.ingest_files);
+                let failed = ing
+                    .failed
+                    .get(&id)
+                    .filter(|(fp, _)| *fp == ing.fingerprint(&a.ingest_files))
+                    .map(|(_, e)| e.clone());
                 Some(Proposal {
                     application_id: id,
                     name: a.game.name.clone(),
@@ -271,6 +332,7 @@ pub fn poll(app: &App) {
                     file_names: a.ingest_files.iter().map(|f| rel(f, &root)).collect(),
                     files: a.ingest_files,
                     dismissed,
+                    failed,
                     job: busy.get(&id).copied(),
                 })
             })
@@ -279,7 +341,7 @@ pub fn poll(app: &App) {
 
     // 4. Act on them.
     if settings.auto_apply {
-        for p in proposals.iter().filter(|p| !p.dismissed && p.job.is_none()) {
+        for p in proposals.iter().filter(|p| !p.dismissed && p.failed.is_none() && p.job.is_none()) {
             match p.kind {
                 ProposalKind::New | ProposalKind::Update => {
                     app.jobs.enqueue(JobKind::Apply { application_id: p.application_id }, format!("Update {}", p.name));
@@ -298,6 +360,18 @@ pub fn poll(app: &App) {
             p
         })
         .collect();
+}
+
+const RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// Remembers that updating `application_id` failed, so it isn't retried on its own with the same files.
+pub fn note_failure(app: &App, application_id: u64, error: &str) {
+    let mut ing = lock(&app.ingest);
+    let files = ing.proposals.iter().find(|p| p.application_id == application_id).map(|p| p.files.clone());
+    if let Some(files) = files {
+        let fp = ing.fingerprint(&files);
+        ing.failed.insert(application_id, (fp, error.to_string()));
+    }
 }
 
 /// Moves ingest files that hold nothing newer than the library out of the way.

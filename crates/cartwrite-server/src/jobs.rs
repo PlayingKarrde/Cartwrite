@@ -225,6 +225,9 @@ pub fn run_next(app: &App) {
         }
         Err(e) => {
             app.error(format!("{label}: {e}"));
+            if let JobKind::Apply { application_id } = kind {
+                crate::ingest::note_failure(app, application_id, e);
+            }
             Status::Failed
         }
     };

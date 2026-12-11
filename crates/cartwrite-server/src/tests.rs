@@ -240,3 +240,40 @@ fn unfinished_output_names() {
     assert!(!u("game.xci"));
     assert!(!u("movie.mkv.part"));
 }
+
+#[test]
+fn a_failed_update_is_not_retried_until_its_files_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env("failed", LibraryFormat::Xci);
+    let lib = e.app.paths.library.join("games");
+    base_nsp(&e.keys, &lib.join("Game.nsp"));
+    settle(&e.app);
+    // The new XCI can't be written next to the base game.
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o555)).unwrap();
+    update_nsp(&e.keys, &e.app.paths.ingest.join("update.nsp"), 0x20000);
+    settle(&e.app);
+    settle(&e.app);
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let statuses = e.app.jobs.with_list(|l| l.iter().map(|j| j.status).collect::<Vec<_>>());
+    assert_eq!(statuses, [jobs::Status::Failed]);
+    let proposals = lock(&e.app.ingest).proposals.clone();
+    assert!(proposals[0].failed.is_some());
+
+    // A changed file is tried again, and works now.
+    update_nsp(&e.keys, &e.app.paths.ingest.join("update.nsp"), 0x30000);
+    settle(&e.app);
+    let statuses = e.app.jobs.with_list(|l| l.iter().map(|j| j.status).collect::<Vec<_>>());
+    assert_eq!(statuses, [jobs::Status::Failed, jobs::Status::Done]);
+}
+
+#[test]
+fn an_unreadable_file_is_read_again_once_it_changes() {
+    let e = env("unreadable", LibraryFormat::Xci);
+    let f = e.app.paths.ingest.join("update.nsp");
+    std::fs::write(&f, b"PFS0 still copying").unwrap();
+    settle(&e.app);
+    assert!(matches!(lock(&e.app.ingest).files[&f].state, ingest::FileState::Error(_)));
+    update_nsp(&e.keys, &f, 0x20000);
+    settle(&e.app);
+    assert!(matches!(lock(&e.app.ingest).files[&f].state, ingest::FileState::Scanned(_)));
+}

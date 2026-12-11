@@ -82,10 +82,14 @@ async fn status(State(app): Shared) -> Json<Value> {
                     "modified": f.mtime.map(secs),
                     "state": state,
                     "error": error,
+                    "unchanged_for": f.since.elapsed().as_secs(),
+                    "seen_for": f.first_seen.elapsed().as_secs(),
+                    "changes": f.changes,
+                    "last_change": f.last_change,
                 })
             })
             .collect();
-        json!({ "files": files, "proposals": ing.proposals })
+        json!({ "files": files, "proposals": ing.proposals, "stable_secs": app.settings().stable_secs })
     };
     let keys = serde_json::to_value(&*lock(&app.keys)).unwrap_or(Value::Null);
     let jobs = app.jobs.with_list(|l| serde_json::to_value(l).unwrap_or(Value::Null));
@@ -172,6 +176,7 @@ async fn proposal_action(State(app): Shared, UrlPath((id, action)): UrlPath<(Str
     let p = proposal.ok_or_else(|| bad("nothing waiting for that game"))?;
     match action.as_str() {
         "apply" => {
+            lock(&app.ingest).failed.remove(&id);
             app.jobs.enqueue(JobKind::Apply { application_id: id }, format!("Update {}", p.name));
         }
         "dismiss" => {
